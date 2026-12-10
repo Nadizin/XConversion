@@ -9,7 +9,9 @@ Conversor universal de arquivos **100% em Rust** inspirado na praticidade instan
    - Baixa automaticamente sob demanda um **FFmpeg moderno (9.1+ no Windows / master GPL no Linux)** em vez de depender de binários antigos de 2023.
    - Faz um **probe real de 2 frames** em cada encoder (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`, `amf`, `qsv`, `vaapi`) para garantir que o codec realmente funciona no driver instalado.
    - Usa **`-progress pipe:1`** com drenagem assíncrona separada de `stdout` e `stderr`, eliminando deadlocks de buffer que congelavam a barra de progresso no meio.
-   - **Smart Remux:** ao trocar apenas o container (ex.: `.mkv` → `.mp4` com codecs compatíveis), faz `-c copy` em ~1 segundo sem re-encodar.
+   - **Compatibilidade máxima H.264:** todos os presets principais de MP4/MOV/MKV garantem saída em **H.264 8-bit (`yuv420p`, profile `high`) + AAC + `+faststart`**, transcodificando automaticamente vídeos vindos em **H.265/HEVC**, **AV1**, **VP9** ou **10-bit** para máxima compatibilidade com qualquer app/player/editor.
+   - **Presets prontos de compressão e baixa resolução (estilo FileConverter):** `MP4 (H.264 Compatível)`, `MP4 (Comprimido)`, `MP4 (Baixa Qualidade)`, `MP4 (720p Leve)` e `MP4 (480p Baixa Res.)`, além de extração de áudio (`MP3`, `WAV`, `FLAC`, `OGG`, `OPUS`) e `GIF`.
+   - **Smart Remux seguro:** só faz `-c copy` instantâneo quando a entrada já é estritamente **H.264 8-bit + AAC/MP3** (e sem redução de qualidade/resolução).
    - **Fallback automático para CPU:** se qualquer vídeo/filtro incompatível falhar na GPU, o motor cai automaticamente para `libx264`/`libx265`/`libsvtav1` sem interromper seu lote.
 3. **Interface AMOLED Nativa (`iced` + `tiny-skia`):** abre instantaneamente (~30–50 ms), usa ~15–25 MB de RAM enquanto converte e não disputa contexto/VRAM da GPU com o NVENC.
 4. **Multiplataforma (Windows + Linux):**

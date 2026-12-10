@@ -452,6 +452,15 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
     if !preset.allow_remux {
         return false;
     }
+    // Never remux if resizing, changing FPS, or targeting compression/low quality
+    if preset.max_height.is_some()
+        || preset.max_width.is_some()
+        || preset.target_fps.is_some()
+        || matches!(preset.quality, crate::config::QualityProfile::Compressed | crate::config::QualityProfile::Low)
+    {
+        return false;
+    }
+
     let input_ext = input
         .extension()
         .and_then(|e| e.to_str())
@@ -468,25 +477,42 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
         return false;
     };
     let vcodec = v.codec_name.to_ascii_lowercase();
+    let pix_fmt = v
+        .pix_fmt
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let acodec = media
         .audio
         .as_ref()
         .map(|a| a.codec_name.to_ascii_lowercase());
 
+    // Strict codec compatibility check:
+    // If preset targets H.264, ONLY allow remux when input is ALREADY 8-bit H.264 (yuv420p/nv12).
+    // HEVC (H.265), AV1, VP9, 10-bit streams, etc. will ALWAYS be transcoded to universal H.264!
+    let v_ok = match preset.video_codec {
+        VideoCodec::H264 => {
+            let is_8bit_420 = pix_fmt.is_empty()
+                || matches!(pix_fmt.as_str(), "yuv420p" | "yuvj420p" | "nv12");
+            vcodec == "h264" && is_8bit_420
+        }
+        VideoCodec::Hevc => matches!(vcodec.as_str(), "hevc" | "h265"),
+        VideoCodec::Av1 => vcodec == "av1",
+        VideoCodec::Vp9 => vcodec == "vp9",
+        VideoCodec::Gif | VideoCodec::None => false,
+    };
+
+    if !v_ok {
+        return false;
+    }
+
     match out_ext.as_str() {
-        "mp4" | "mov" => {
-            let v_ok = matches!(vcodec.as_str(), "h264" | "hevc" | "h265" | "av1");
-            let a_ok = match acodec.as_deref() {
-                None => true,
-                Some("aac" | "mp3" | "alac" | "ac3" | "eac3") => true,
-                _ => false,
-            };
-            v_ok && a_ok
-        }
-        "mkv" => {
-            // Matroska accepts almost every modern video/audio codec cleanly
-            !vcodec.is_empty()
-        }
+        "mp4" | "mov" => match acodec.as_deref() {
+            None => true,
+            Some("aac" | "mp3") => true,
+            _ => false,
+        },
+        "mkv" => true,
         _ => false,
     }
 }
@@ -571,11 +597,21 @@ pub fn build_ffmpeg_args(
                 .map(|(w, h)| w % 2 != 0 || h % 2 != 0)
                 .unwrap_or(false);
 
+            let mut base_vf: Vec<String> = Vec::new();
+            if let Some(fps) = preset.target_fps {
+                base_vf.push(format!("fps={fps}"));
+            }
+            if let Some(max_h) = preset.max_height {
+                // Downscale preserving aspect ratio, force even width (-2), never upscale
+                base_vf.push(format!("scale=-2:'min({max_h},ih)':flags=lanczos"));
+            } else if let Some(max_w) = preset.max_width {
+                base_vf.push(format!("scale='min({max_w},iw)':-2:flags=lanczos"));
+            } else if needs_even_scale {
+                base_vf.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
+            }
+
             if let Some(hw) = hw_enc {
-                let mut vf_parts: Vec<String> = Vec::new();
-                if needs_even_scale {
-                    vf_parts.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
-                }
+                let mut vf_parts = base_vf;
                 if is_vaapi {
                     vf_parts.push("format=nv12,hwupload".into());
                 }
@@ -588,7 +624,7 @@ pub fn build_ffmpeg_args(
                 match hw.vendor {
                     GpuVendor::Nvidia => {
                         // RTX 5060 / Blackwell & Turing+ NVENC best-practice flags:
-                        // No unstable CUDA filter graphs, pure VBR CQ mode, spatial AQ, universal yuv420p.
+                        // No unstable CUDA filter graphs, pure VBR CQ mode, spatial AQ, universal 8-bit yuv420p.
                         args.extend([
                             "-preset".into(),
                             preset.quality.nvenc_preset().into(),
@@ -603,6 +639,9 @@ pub fn build_ffmpeg_args(
                             "-pix_fmt".into(),
                             "yuv420p".into(),
                         ]);
+                        if codec == VideoCodec::H264 {
+                            args.extend(["-profile:v".into(), "high".into()]);
+                        }
                     }
                     GpuVendor::Amd => {
                         if is_vaapi {
@@ -639,8 +678,8 @@ pub fn build_ffmpeg_args(
                 }
             } else {
                 // Pure CPU high-compatibility encoding
-                if needs_even_scale {
-                    args.extend(["-vf".into(), "scale=trunc(iw/2)*2:trunc(ih/2)*2".into()]);
+                if !base_vf.is_empty() {
+                    args.extend(["-vf".into(), base_vf.join(",")]);
                 }
                 let (enc, extra) = match codec {
                     VideoCodec::H264 => (
@@ -648,6 +687,8 @@ pub fn build_ffmpeg_args(
                         vec![
                             "-preset".into(),
                             "medium".into(),
+                            "-profile:v".into(),
+                            "high".into(),
                             "-crf".into(),
                             preset.quality.cpu_crf().to_string(),
                             "-pix_fmt".into(),
@@ -847,6 +888,73 @@ mod tests {
         assert!(can_smart_remux(Path::new("clip.mkv"), &preset, &media));
         // Same container should re-encode instead of copying itself
         assert!(!can_smart_remux(Path::new("clip.mp4"), &preset, &media));
+    }
+
+    #[test]
+    fn hevc_and_av1_never_remux_when_target_is_h264() {
+        let preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "mp4-h264")
+            .unwrap();
+
+        for (codec, pix) in [
+            ("hevc", "yuv420p"),
+            ("av1", "yuv420p"),
+            ("h264", "yuv420p10le"),
+        ] {
+            let media = MediaInfo {
+                duration_secs: 10.0,
+                format_name: "matroska".into(),
+                size_bytes: 1024,
+                video: Some(StreamInfo {
+                    codec_type: "video".into(),
+                    codec_name: codec.into(),
+                    width: Some(1920),
+                    height: Some(1080),
+                    pix_fmt: Some(pix.into()),
+                }),
+                audio: Some(StreamInfo {
+                    codec_type: "audio".into(),
+                    codec_name: "aac".into(),
+                    width: None,
+                    height: None,
+                    pix_fmt: None,
+                }),
+            };
+            assert!(
+                !can_smart_remux(Path::new("clip.mkv"), &preset, &media),
+                "Expected {codec}/{pix} to transcode to H.264 instead of remuxing"
+            );
+        }
+    }
+
+    #[test]
+    fn mp4_720p_applies_downscale_filter_and_h264_profile() {
+        let preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "mp4-720p")
+            .unwrap();
+        let media = MediaInfo::default();
+        let gpu = GpuCapabilities {
+            ffmpeg_signature: "test".into(),
+            gpu_name: None,
+            driver_version: None,
+            primary_vendor: GpuVendor::CpuOnly,
+            encoders: vec![],
+        };
+
+        let (_, args) = build_ffmpeg_args(
+            Path::new("in.mkv"),
+            Path::new("in_720p.mp4"),
+            &preset,
+            &media,
+            &gpu,
+            false,
+            true,
+        );
+        assert!(args.iter().any(|a| a.contains("min(720,ih)")));
+        assert!(args.iter().any(|a| a == "libx264"));
+        assert!(args.iter().any(|a| a == "high"));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use xconversion_core::converter::{format_bytes, format_duration, validate_input_
 use xconversion_core::{
     AppConfig, AppPaths, ConversionBackend, ConversionEvent, ConversionJob, ConversionManager,
     DownloadProgress, EngineManager, EngineStatus, GpuCapabilities, IntegrationStatus,
-    OsIntegration, ProgressMetrics, QualityProfile,
+    OsIntegration, ProgressMetrics, VideoCodec,
 };
 
 #[derive(Parser, Debug, Clone)]
@@ -114,7 +114,9 @@ enum Message {
     ToggleOverwrite(bool),
     TogglePresetEnabled(String, bool),
     CyclePresetQuality(String),
+    CyclePresetResolution(String),
     TogglePresetRemux(String, bool),
+    ResetPresets,
     // Engine & System actions
     DownloadOrUpdateEngine,
     ReprobeGpu,
@@ -462,11 +464,21 @@ impl XConversionApp {
             }
             Message::CyclePresetQuality(id) => {
                 if let Some(p) = self.config.presets.iter_mut().find(|p| p.id == id) {
-                    p.quality = match p.quality {
-                        QualityProfile::Fast => QualityProfile::Balanced,
-                        QualityProfile::Balanced => QualityProfile::High,
-                        QualityProfile::High => QualityProfile::Fast,
+                    p.quality = p.quality.next();
+                }
+                let _ = self.config.save(&self.paths);
+            }
+            Message::CyclePresetResolution(id) => {
+                if let Some(p) = self.config.presets.iter_mut().find(|p| p.id == id) {
+                    p.max_height = match p.max_height {
+                        None => Some(1080),
+                        Some(1080) => Some(720),
+                        Some(720) => Some(480),
+                        Some(_) => None,
                     };
+                    if p.max_height.is_some() {
+                        p.allow_remux = false;
+                    }
                 }
                 let _ = self.config.save(&self.paths);
             }
@@ -475,6 +487,14 @@ impl XConversionApp {
                     p.allow_remux = val;
                 }
                 let _ = self.config.save(&self.paths);
+            }
+            Message::ResetPresets => {
+                self.config.reset_presets();
+                let _ = self.config.save(&self.paths);
+                self.banner = Some(
+                    "Presets padrao restaurados (H.264 compativel, Comprimido, Baixa Qualidade, 720p, 480p)."
+                        .into(),
+                );
             }
             Message::DownloadOrUpdateEngine => {
                 if self.is_busy {
@@ -939,50 +959,75 @@ impl XConversionApp {
     }
 
     fn view_tab_presets(&self) -> Element<'_, Message> {
-        let mut col = column![
-            text("Ative ou personalize os formatos exibidos no menu de contexto:")
+        let header_row = row![
+            text("Ative ou personalize os formatos exibidos no menu de contexto (H.264 universal por padrao):")
                 .size(12)
-                .color(theme::TEXT_MUTED)
+                .color(theme::TEXT_MUTED),
+            Space::with_width(Length::Fill),
+            button(text("Restaurar Padroes").size(11))
+                .padding([5, 10])
+                .style(theme::ghost_button)
+                .on_press(Message::ResetPresets),
         ]
-        .spacing(8);
+        .align_y(Alignment::Center);
+
+        let mut col = column![header_row].spacing(8);
 
         for p in &self.config.presets {
             let id_toggle = p.id.clone();
             let id_qual = p.id.clone();
+            let id_res = p.id.clone();
             let id_remux = p.id.clone();
+            let is_video = p.video_codec != VideoCodec::None && p.video_codec != VideoCodec::Gif;
 
-            let card = container(
-                row![
-                    toggler(p.enabled)
-                        .on_toggle(move |v| Message::TogglePresetEnabled(id_toggle.clone(), v)),
-                    column![
-                        text(&p.name).size(14).color(theme::TEXT_PRIMARY),
-                        text(format!(
-                            "{} • Saida .{} • {}",
-                            p.category,
-                            p.output_extension,
-                            p.quality.label()
-                        ))
-                        .size(11)
-                        .color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(2),
-                    Space::with_width(Length::Fill),
+            let mut controls = row![
+                toggler(p.enabled)
+                    .on_toggle(move |v| Message::TogglePresetEnabled(id_toggle.clone(), v)),
+                column![
+                    text(&p.name).size(14).color(theme::TEXT_PRIMARY),
+                    text(format!(
+                        "{} • .{} • Qualidade: {} • Res: {}",
+                        p.category,
+                        p.output_extension,
+                        p.quality.label(),
+                        p.resolution_label()
+                    ))
+                    .size(11)
+                    .color(theme::TEXT_MUTED),
+                ]
+                .spacing(2),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            if is_video {
+                controls = controls.push(
+                    button(text(p.resolution_label()).size(11))
+                        .padding([4, 10])
+                        .style(theme::ghost_button)
+                        .on_press(Message::CyclePresetResolution(id_res)),
+                );
+            }
+
+            controls = controls
+                .push(
                     button(text(p.quality.label()).size(11))
                         .padding([4, 10])
                         .style(theme::ghost_button)
                         .on_press(Message::CyclePresetQuality(id_qual)),
+                )
+                .push(
                     toggler(p.allow_remux)
                         .label("Remux")
                         .text_size(11)
                         .on_toggle(move |v| Message::TogglePresetRemux(id_remux.clone(), v)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .padding([10, 14])
-            .width(Length::Fill)
-            .style(theme::card_style);
+                );
+
+            let card = container(controls)
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(theme::card_style);
 
             col = col.push(card);
         }

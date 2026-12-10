@@ -70,8 +70,13 @@ async fn main() -> Result<()> {
             for p in &config.presets {
                 let status = if p.enabled { "ON " } else { "OFF" };
                 println!(
-                    "  [{status}] {:<14} | {:<20} | .{} (remux={})",
-                    p.id, p.name, p.output_extension, p.allow_remux
+                    "  [{status}] {:<15} | {:<24} | .{} | {} | {} (remux={})",
+                    p.id,
+                    p.name,
+                    p.output_extension,
+                    p.quality.label(),
+                    p.resolution_label(),
+                    p.allow_remux
                 );
             }
         }

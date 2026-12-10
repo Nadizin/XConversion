@@ -135,6 +135,8 @@ enum Message {
     ChangeEncodingSpeed(EncodingSpeed),
     ChangeScalePercent(u16),
     SetMaxHeight(Option<u32>),
+    SetMaxSizePreset(Option<f32>),
+    EditMaxSizeInput(String),
     SetRotation(Rotation),
     TogglePresetRemux(bool),
     TogglePresetAudio(bool),
@@ -167,6 +169,7 @@ struct XConversionApp {
     paths: AppPaths,
     config: AppConfig,
     selected_preset_idx: usize,
+    max_size_input: String,
     presets_dirty: bool,
     // Async worker communication
     rx: Arc<Mutex<mpsc::UnboundedReceiver<WorkerSignal>>>,
@@ -213,12 +216,20 @@ impl XConversionApp {
             None => (AppMode::Dashboard, DashTab::ConversionPresets, None),
         };
 
+        let initial_max_size = config
+            .presets
+            .first()
+            .and_then(|p| p.max_size_mb)
+            .map(format_size_mb)
+            .unwrap_or_default();
+
         let mut app = Self {
             mode,
             tab,
             paths,
             config,
             selected_preset_idx: 0,
+            max_size_input: initial_max_size,
             presets_dirty: false,
             rx: Arc::new(Mutex::new(rx)),
             tx,
@@ -416,6 +427,16 @@ impl XConversionApp {
         self.config.presets.get_mut(self.selected_preset_idx)
     }
 
+    fn sync_preset_inputs(&mut self) {
+        self.max_size_input = self
+            .config
+            .presets
+            .get(self.selected_preset_idx)
+            .and_then(|p| p.max_size_mb)
+            .map(format_size_mb)
+            .unwrap_or_default();
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
@@ -511,6 +532,7 @@ impl XConversionApp {
             Message::SelectPresetIndex(idx) => {
                 if idx < self.config.presets.len() {
                     self.selected_preset_idx = idx;
+                    self.sync_preset_inputs();
                 }
             }
             Message::NewPreset => {
@@ -537,6 +559,7 @@ impl XConversionApp {
                     target_fps: None,
                     max_width: None,
                     max_height: None,
+                    max_size_mb: None,
                     filename_template: "(p)(f)_custom".into(),
                     post_action: PostConversionAction::None,
                     output_suffix: None,
@@ -545,6 +568,7 @@ impl XConversionApp {
                 preset.sync_from_output_format(OutputFormat::Mp4);
                 self.config.presets.push(preset);
                 self.selected_preset_idx = self.config.presets.len() - 1;
+                self.sync_preset_inputs();
                 self.presets_dirty = true;
             }
             Message::DuplicatePreset => {
@@ -557,6 +581,7 @@ impl XConversionApp {
                     let insert_at = self.selected_preset_idx + 1;
                     self.config.presets.insert(insert_at, copy);
                     self.selected_preset_idx = insert_at;
+                    self.sync_preset_inputs();
                     self.presets_dirty = true;
                 }
             }
@@ -568,6 +593,7 @@ impl XConversionApp {
                         .presets
                         .swap(self.selected_preset_idx, self.selected_preset_idx - 1);
                     self.selected_preset_idx -= 1;
+                    self.sync_preset_inputs();
                     self.presets_dirty = true;
                 }
             }
@@ -577,6 +603,7 @@ impl XConversionApp {
                         .presets
                         .swap(self.selected_preset_idx, self.selected_preset_idx + 1);
                     self.selected_preset_idx += 1;
+                    self.sync_preset_inputs();
                     self.presets_dirty = true;
                 }
             }
@@ -588,6 +615,7 @@ impl XConversionApp {
                     if self.selected_preset_idx >= self.config.presets.len() {
                         self.selected_preset_idx = self.config.presets.len() - 1;
                     }
+                    self.sync_preset_inputs();
                     self.presets_dirty = true;
                 }
             }
@@ -655,6 +683,32 @@ impl XConversionApp {
                     if h.is_some() {
                         p.scale_percent = 100;
                         p.allow_remux = false;
+                    }
+                    self.presets_dirty = true;
+                }
+            }
+            Message::SetMaxSizePreset(limit) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.max_size_mb = limit;
+                    if limit.is_some() {
+                        p.allow_remux = false;
+                    }
+                    self.presets_dirty = true;
+                }
+                self.sync_preset_inputs();
+            }
+            Message::EditMaxSizeInput(raw) => {
+                let normalized = raw.replace(',', ".");
+                let trimmed = normalized.trim();
+                self.max_size_input = raw;
+                if let Some(p) = self.selected_preset_mut() {
+                    if trimmed.is_empty() {
+                        p.max_size_mb = None;
+                    } else if let Ok(val) = trimmed.parse::<f32>() {
+                        if val.is_finite() && val > 0.0 {
+                            p.max_size_mb = Some(val.clamp(0.1, 50_000.0));
+                            p.allow_remux = false;
+                        }
                     }
                     self.presets_dirty = true;
                 }
@@ -734,6 +788,7 @@ impl XConversionApp {
             Message::ResetPresets => {
                 self.config.reset_presets();
                 self.selected_preset_idx = 0;
+                self.sync_preset_inputs();
                 self.presets_dirty = true;
                 self.banner = Some(
                     "Presets restaurados ao padrao FileConverter (Video + Audio + Imagem). Clique em Save para aplicar no menu."
@@ -1442,6 +1497,47 @@ impl XConversionApp {
             }
             visual_sec = visual_sec.push(rot_row);
 
+            if p.category == "Video" && p.output_format != OutputFormat::Gif {
+                let active_mb = p.max_size_mb;
+                let is_limit = |target: Option<f32>| match (active_mb, target) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => (a - b).abs() < 0.05,
+                    _ => false,
+                };
+                visual_sec = visual_sec.push(
+                    row![
+                        text("Max Size (MB)")
+                            .size(12)
+                            .color(theme::TEXT_MUTED)
+                            .width(Length::Fixed(110.0)),
+                        button(text("Sem limite").size(11))
+                            .padding([4, 8])
+                            .style(theme::segment_button(is_limit(None)))
+                            .on_press(Message::SetMaxSizePreset(None)),
+                        button(text("2 MB").size(11))
+                            .padding([4, 8])
+                            .style(theme::segment_button(is_limit(Some(2.0))))
+                            .on_press(Message::SetMaxSizePreset(Some(2.0))),
+                        button(text("5 MB").size(11))
+                            .padding([4, 8])
+                            .style(theme::segment_button(is_limit(Some(5.0))))
+                            .on_press(Message::SetMaxSizePreset(Some(5.0))),
+                        button(text("10 MB").size(11))
+                            .padding([4, 8])
+                            .style(theme::segment_button(is_limit(Some(10.0))))
+                            .on_press(Message::SetMaxSizePreset(Some(10.0))),
+                        text_input("Ex: 2 ou 8.5", &self.max_size_input)
+                            .size(12)
+                            .padding([4, 8])
+                            .width(Length::Fixed(84.0))
+                            .style(theme::amoled_text_input)
+                            .on_input(Message::EditMaxSizeInput),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                );
+            }
+
             center_col = center_col.push(
                 container(visual_sec)
                     .padding(12)
@@ -2135,6 +2231,14 @@ impl XConversionApp {
         .width(Length::Fill)
         .style(theme::card_style)
         .into()
+    }
+}
+
+fn format_size_mb(mb: f32) -> String {
+    if (mb - mb.round()).abs() < 0.05 {
+        format!("{}", mb.round() as u32)
+    } else {
+        format!("{mb:.1}")
     }
 }
 

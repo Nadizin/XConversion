@@ -685,7 +685,7 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
     if preset.category == "Image" {
         return false;
     }
-    // Never remux if resizing, rotating, changing FPS, stripping audio, or targeting compression/low quality
+    // Never remux if resizing, rotating, changing FPS, stripping audio, targeting compression/low quality, or capping output size
     if preset.max_height.is_some()
         || preset.max_width.is_some()
         || preset.scale_percent != 100
@@ -693,6 +693,7 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
         || preset.target_fps.is_some()
         || !preset.audio_enabled
         || preset.quality_percent < 70
+        || preset.max_size_mb.is_some()
     {
         return false;
     }
@@ -753,7 +754,11 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
     }
 }
 
-fn build_video_filters(preset: &Preset, needs_even_scale: bool) -> Vec<String> {
+fn build_video_filters(
+    preset: &Preset,
+    needs_even_scale: bool,
+    size_budget_video_kbps: Option<u32>,
+) -> Vec<String> {
     let mut vf_parts: Vec<String> = Vec::new();
 
     match preset.rotation {
@@ -763,12 +768,26 @@ fn build_video_filters(preset: &Preset, needs_even_scale: bool) -> Vec<String> {
         Rotation::Deg270 => vf_parts.push("transpose=2".into()),
     }
 
-    if let Some(fps) = preset.target_fps {
+    let (auto_h, auto_fps) = match size_budget_video_kbps {
+        Some(vk) if vk < 300 => (Some(360u32), Some(24u32)),
+        Some(vk) if vk < 600 => (Some(480u32), Some(24u32)),
+        Some(vk) if vk < 1300 => (Some(720u32), Some(30u32)),
+        _ => (None, None),
+    };
+
+    let eff_fps = match (preset.target_fps, auto_fps) {
+        (Some(u), Some(a)) => Some(u.min(a)),
+        (Some(u), None) => Some(u),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    if let Some(fps) = eff_fps {
         vf_parts.push(format!("fps={fps}"));
     }
 
     if let Some(max_h) = preset.max_height {
-        vf_parts.push(format!("scale=-2:'min({max_h},ih)':flags=lanczos"));
+        let cap_h = auto_h.map(|a| max_h.min(a)).unwrap_or(max_h);
+        vf_parts.push(format!("scale=-2:'min({cap_h},ih)':flags=lanczos"));
     } else if let Some(max_w) = preset.max_width {
         vf_parts.push(format!("scale='min({max_w},iw)':-2:flags=lanczos"));
     } else if preset.scale_percent > 0 && preset.scale_percent < 100 {
@@ -776,6 +795,8 @@ fn build_video_filters(preset: &Preset, needs_even_scale: bool) -> Vec<String> {
         vf_parts.push(format!(
             "scale=trunc(iw*{pct}/100/2)*2:trunc(ih*{pct}/100/2)*2:flags=lanczos"
         ));
+    } else if let Some(cap_h) = auto_h {
+        vf_parts.push(format!("scale=-2:'min({cap_h},ih)':flags=lanczos"));
     } else if needs_even_scale {
         vf_parts.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
     }
@@ -807,7 +828,7 @@ pub fn build_ffmpeg_args(
     if preset.category == "Image" {
         args.push("-i".into());
         args.push(input.to_string_lossy().into_owned());
-        let vf = build_video_filters(preset, false);
+        let vf = build_video_filters(preset, false, None);
         if !vf.is_empty() {
             args.extend(["-vf".into(), vf.join(",")]);
         }
@@ -930,10 +951,21 @@ pub fn build_ffmpeg_args(
                 .map(|(w, h)| w % 2 != 0 || h % 2 != 0)
                 .unwrap_or(false);
 
-            let base_vf = build_video_filters(preset, needs_even_scale);
             let cq = preset.nvenc_cq();
             let crf = preset.cpu_crf();
-            let is_low_quality = preset.quality_percent <= 45;
+            let is_compressed_tier = preset.quality_percent <= 55;
+            let size_budget = compute_target_bitrates_kbps(
+                preset.max_size_mb,
+                media.duration_secs,
+                preset.audio_enabled,
+                preset.audio_codec,
+                preset.audio_bitrate_kbps,
+            );
+            let base_vf = build_video_filters(
+                preset,
+                needs_even_scale,
+                size_budget.map(|(vk, _)| vk),
+            );
 
             if let Some(hw) = hw_enc {
                 let mut vf_parts = base_vf;
@@ -953,19 +985,34 @@ pub fn build_ffmpeg_args(
                             preset.encoding_speed.nvenc_preset().into(),
                             "-rc".into(),
                             "vbr".into(),
-                            "-cq".into(),
-                            cq.to_string(),
-                            "-b:v".into(),
-                            "0".into(),
-                            "-pix_fmt".into(),
-                            "yuv420p".into(),
                         ]);
-                        if is_low_quality {
-                            // Force true low-bitrate compression on NVENC (disable spatial AQ inflation & set qmin)
-                            let qmin = cq.saturating_sub(4);
-                            args.extend(["-qmin".into(), qmin.to_string()]);
+                        if let Some((vk, _)) = size_budget {
+                            args.extend([
+                                "-b:v".into(),
+                                format!("{vk}k"),
+                                "-maxrate".into(),
+                                format!("{vk}k"),
+                                "-bufsize".into(),
+                                format!("{}k", vk.max(120)),
+                                "-pix_fmt".into(),
+                                "yuv420p".into(),
+                            ]);
                         } else {
-                            args.extend(["-spatial-aq".into(), "1".into()]);
+                            args.extend([
+                                "-cq".into(),
+                                cq.to_string(),
+                                "-b:v".into(),
+                                "0".into(),
+                                "-pix_fmt".into(),
+                                "yuv420p".into(),
+                            ]);
+                            if is_compressed_tier {
+                                // Force true low-bitrate compression on NVENC (disable spatial AQ inflation & set qmin)
+                                let qmin = cq.saturating_sub(4);
+                                args.extend(["-qmin".into(), qmin.to_string()]);
+                            } else {
+                                args.extend(["-spatial-aq".into(), "1".into()]);
+                            }
                         }
                         if codec == VideoCodec::H264 {
                             args.extend(["-profile:v".into(), "high".into()]);
@@ -973,7 +1020,20 @@ pub fn build_ffmpeg_args(
                     }
                     GpuVendor::Amd => {
                         if is_vaapi {
-                            args.extend(["-qp".into(), cq.to_string()]);
+                            if let Some((vk, _)) = size_budget {
+                                args.extend([
+                                    "-rc_mode".into(),
+                                    "VBR".into(),
+                                    "-b:v".into(),
+                                    format!("{vk}k"),
+                                    "-maxrate".into(),
+                                    format!("{vk}k"),
+                                    "-bufsize".into(),
+                                    format!("{}k", vk.max(120)),
+                                ]);
+                            } else {
+                                args.extend(["-qp".into(), cq.to_string()]);
+                            }
                             if codec == VideoCodec::H264 {
                                 args.extend(["-profile:v".into(), "high".into()]);
                             }
@@ -983,28 +1043,75 @@ pub fn build_ffmpeg_args(
                                 "transcoding".into(),
                                 "-quality".into(),
                                 preset.encoding_speed.amf_quality().into(),
-                                "-rc".into(),
-                                "cqp".into(),
-                                "-qp_i".into(),
-                                cq.to_string(),
-                                "-qp_p".into(),
-                                cq.to_string(),
-                                "-pix_fmt".into(),
-                                "nv12".into(),
                             ]);
-                            if codec == VideoCodec::H264 {
+                            if let Some((vk, _)) = size_budget {
                                 args.extend([
-                                    "-qp_b".into(),
-                                    cq.saturating_add(2).min(51).to_string(),
-                                    "-profile:v".into(),
-                                    "high".into(),
+                                    "-rc".into(),
+                                    "vbr_peak".into(),
+                                    "-b:v".into(),
+                                    format!("{vk}k"),
+                                    "-maxrate".into(),
+                                    format!("{vk}k"),
+                                    "-bufsize".into(),
+                                    format!("{}k", vk.max(120)),
+                                    "-pix_fmt".into(),
+                                    "nv12".into(),
                                 ]);
+                            } else {
+                                args.extend([
+                                    "-rc".into(),
+                                    "cqp".into(),
+                                    "-qp_i".into(),
+                                    cq.to_string(),
+                                    "-qp_p".into(),
+                                    cq.to_string(),
+                                    "-pix_fmt".into(),
+                                    "nv12".into(),
+                                ]);
+                                if codec == VideoCodec::H264 {
+                                    args.extend([
+                                        "-qp_b".into(),
+                                        cq.saturating_add(2).min(51).to_string(),
+                                    ]);
+                                }
+                            }
+                            if codec == VideoCodec::H264 {
+                                args.extend(["-profile:v".into(), "high".into()]);
                             }
                         }
                     }
                     GpuVendor::Intel => {
                         if is_vaapi {
-                            args.extend(["-qp".into(), cq.to_string()]);
+                            if let Some((vk, _)) = size_budget {
+                                args.extend([
+                                    "-rc_mode".into(),
+                                    "VBR".into(),
+                                    "-b:v".into(),
+                                    format!("{vk}k"),
+                                    "-maxrate".into(),
+                                    format!("{vk}k"),
+                                    "-bufsize".into(),
+                                    format!("{}k", vk.max(120)),
+                                ]);
+                            } else {
+                                args.extend(["-qp".into(), cq.to_string()]);
+                            }
+                            if codec == VideoCodec::H264 {
+                                args.extend(["-profile:v".into(), "high".into()]);
+                            }
+                        } else if let Some((vk, _)) = size_budget {
+                            args.extend([
+                                "-preset".into(),
+                                preset.encoding_speed.qsv_preset().into(),
+                                "-b:v".into(),
+                                format!("{vk}k"),
+                                "-maxrate".into(),
+                                format!("{vk}k"),
+                                "-bufsize".into(),
+                                format!("{}k", vk.max(120)),
+                                "-pix_fmt".into(),
+                                "nv12".into(),
+                            ]);
                             if codec == VideoCodec::H264 {
                                 args.extend(["-profile:v".into(), "high".into()]);
                             }
@@ -1032,14 +1139,29 @@ pub fn build_ffmpeg_args(
                         }
                     }
                     GpuVendor::MediaFoundation => {
-                        args.extend([
-                            "-rate_control".into(),
-                            "quality".into(),
-                            "-quality".into(),
-                            preset.quality_percent.clamp(10, 100).to_string(),
-                            "-pix_fmt".into(),
-                            "nv12".into(),
-                        ]);
+                        if let Some((vk, _)) = size_budget {
+                            args.extend([
+                                "-rate_control".into(),
+                                "u_vbr".into(),
+                                "-b:v".into(),
+                                format!("{vk}k"),
+                                "-maxrate".into(),
+                                format!("{vk}k"),
+                                "-bufsize".into(),
+                                format!("{}k", vk.max(120)),
+                                "-pix_fmt".into(),
+                                "nv12".into(),
+                            ]);
+                        } else {
+                            args.extend([
+                                "-rate_control".into(),
+                                "quality".into(),
+                                "-quality".into(),
+                                preset.quality_percent.clamp(10, 100).to_string(),
+                                "-pix_fmt".into(),
+                                "nv12".into(),
+                            ]);
+                        }
                     }
                     GpuVendor::CpuOnly => {}
                 }
@@ -1053,7 +1175,7 @@ pub fn build_ffmpeg_args(
                 if !base_vf.is_empty() {
                     args.extend(["-vf".into(), base_vf.join(",")]);
                 }
-                let (enc, extra) = match codec {
+                let (enc, mut extra) = match codec {
                     VideoCodec::H264 => (
                         "libx264",
                         vec![
@@ -1095,7 +1217,11 @@ pub fn build_ffmpeg_args(
                             "-crf".into(),
                             crf.saturating_add(6).min(63).to_string(),
                             "-b:v".into(),
-                            "0".into(),
+                            if let Some((vk, _)) = size_budget {
+                                format!("{vk}k")
+                            } else {
+                                "0".into()
+                            },
                             "-row-mt".into(),
                             "1".into(),
                             "-deadline".into(),
@@ -1115,6 +1241,16 @@ pub fn build_ffmpeg_args(
                     }
                     _ => ("libx264", vec![]),
                 };
+                if let Some((vk, _)) = size_budget {
+                    if !matches!(codec, VideoCodec::Theora) {
+                        extra.extend([
+                            "-maxrate".into(),
+                            format!("{vk}k"),
+                            "-bufsize".into(),
+                            format!("{}k", vk.max(120)),
+                        ]);
+                    }
+                }
                 args.extend(["-c:v".into(), enc.into()]);
                 args.extend(extra);
                 ConversionBackend::Cpu {
@@ -1125,6 +1261,16 @@ pub fn build_ffmpeg_args(
     };
 
     // 3. Audio encoding stage
+    let budgeted_audio_kbps = compute_target_bitrates_kbps(
+        preset.max_size_mb,
+        media.duration_secs,
+        preset.audio_enabled,
+        preset.audio_codec,
+        preset.audio_bitrate_kbps,
+    )
+    .and_then(|(_, ak)| ak);
+    let eff_audio_kbps = budgeted_audio_kbps.or(preset.audio_bitrate_kbps);
+
     if !preset.audio_enabled || preset.audio_codec == AudioCodec::None {
         args.push("-an".into());
     } else {
@@ -1132,11 +1278,11 @@ pub fn build_ffmpeg_args(
             AudioCodec::None => args.push("-an".into()),
             AudioCodec::Copy => args.extend(["-c:a".into(), "copy".into()]),
             AudioCodec::Aac => {
-                let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(192));
+                let br = format!("{}k", eff_audio_kbps.unwrap_or(192));
                 args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), br]);
             }
             AudioCodec::Mp3 => {
-                let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(320));
+                let br = format!("{}k", eff_audio_kbps.unwrap_or(320));
                 args.extend(["-c:a".into(), "libmp3lame".into(), "-b:a".into(), br]);
             }
             AudioCodec::Pcm => args.extend(["-c:a".into(), "pcm_s16le".into()]),
@@ -1144,11 +1290,11 @@ pub fn build_ffmpeg_args(
                 args.extend(["-c:a".into(), "flac".into(), "-compression_level".into(), "5".into()]);
             }
             AudioCodec::Vorbis => {
-                let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(192));
+                let br = format!("{}k", eff_audio_kbps.unwrap_or(192));
                 args.extend(["-c:a".into(), "libvorbis".into(), "-b:a".into(), br]);
             }
             AudioCodec::Opus => {
-                let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(128));
+                let br = format!("{}k", eff_audio_kbps.unwrap_or(128));
                 args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), br]);
             }
         }
@@ -1164,6 +1310,41 @@ pub fn build_ffmpeg_args(
 
     args.push(output.to_string_lossy().into_owned());
     (backend, args)
+}
+
+/// Computes constrained `(video_kbps, optional_capped_audio_kbps)` when a target `max_size_mb` is set.
+pub fn compute_target_bitrates_kbps(
+    max_size_mb: Option<f32>,
+    duration_secs: f64,
+    audio_enabled: bool,
+    audio_codec: AudioCodec,
+    requested_audio_kbps: Option<u32>,
+) -> Option<(u32, Option<u32>)> {
+    let mb = max_size_mb.filter(|v| v.is_finite() && *v > 0.0)?;
+    let dur = if duration_secs > 0.1 {
+        duration_secs
+    } else {
+        10.0
+    };
+    // 0.88 safety headroom accounts for MP4/MKV mux overhead & GOP keyframe spikes
+    let total_kbps = ((mb as f64) * 1024.0 * 1024.0 * 8.0 * 0.88) / (dur * 1000.0);
+
+    let has_lossy_audio = audio_enabled
+        && !matches!(
+            audio_codec,
+            AudioCodec::None | AudioCodec::Copy | AudioCodec::Pcm | AudioCodec::Flac
+        );
+    let capped_audio_kbps = if has_lossy_audio {
+        let req = requested_audio_kbps.unwrap_or(128) as f64;
+        let max_audio = (total_kbps * 0.25).clamp(32.0, 192.0);
+        Some(req.min(max_audio).round() as u32)
+    } else {
+        None
+    };
+
+    let audio_drain = capped_audio_kbps.unwrap_or(0) as f64;
+    let video_kbps = (total_kbps - audio_drain).clamp(80.0, 100_000.0).round() as u32;
+    Some((video_kbps, capped_audio_kbps))
 }
 
 /// Expands FileConverter-style `(p)(f)` template into a concrete path (without extension).
@@ -1336,13 +1517,22 @@ mod tests {
     }
 
     #[test]
-    fn mp4_low_quality_uses_aggressive_nvenc_cq_and_qmin_without_spatial_aq() {
-        let preset = default_presets()
-            .into_iter()
-            .find(|p| p.id == "to-mp4-low")
-            .unwrap();
-        assert_eq!(preset.quality_percent, 35);
-        assert_eq!(preset.nvenc_cq(), 38);
+    fn mp4_low_quality_tiers_use_expected_folder_and_nvenc_cq_without_spatial_aq() {
+        let all = default_presets();
+        let alto = all.iter().find(|p| p.id == "to-mp4-low-high").unwrap();
+        let medio = all.iter().find(|p| p.id == "to-mp4-low-medium").unwrap();
+        let baixo = all.iter().find(|p| p.id == "to-mp4-low-light").unwrap();
+
+        assert_eq!(alto.folder_path, vec!["To Mp4 (low quality)"]);
+        assert_eq!(medio.folder_path, vec!["To Mp4 (low quality)"]);
+        assert_eq!(baixo.folder_path, vec!["To Mp4 (low quality)"]);
+
+        assert_eq!(alto.quality_percent, 18);
+        assert_eq!(alto.nvenc_cq(), 44);
+        assert_eq!(medio.quality_percent, 35);
+        assert_eq!(medio.nvenc_cq(), 38);
+        assert_eq!(baixo.quality_percent, 55);
+        assert_eq!(baixo.nvenc_cq(), 31);
 
         let gpu = GpuCapabilities {
             cache_version: 2,
@@ -1360,20 +1550,21 @@ mod tests {
             }],
         };
 
-        let (_, args) = build_ffmpeg_args(
-            Path::new("in.mp4"),
-            Path::new("in_low.mp4"),
-            &preset,
-            &MediaInfo::default(),
-            &gpu,
-            true,
-            PreferredGpuVendor::Auto,
-            false,
-        );
-
-        assert!(args.contains(&"38".to_string()));
-        assert!(args.contains(&"-qmin".to_string()));
-        assert!(!args.contains(&"-spatial-aq".to_string()));
+        for (preset, expected_cq) in [(alto, "44"), (medio, "38"), (baixo, "31")] {
+            let (_, args) = build_ffmpeg_args(
+                Path::new("in.mp4"),
+                Path::new("out.mp4"),
+                preset,
+                &MediaInfo::default(),
+                &gpu,
+                true,
+                PreferredGpuVendor::Auto,
+                false,
+            );
+            assert!(args.contains(&expected_cq.to_string()));
+            assert!(args.contains(&"-qmin".to_string()));
+            assert!(!args.contains(&"-spatial-aq".to_string()));
+        }
     }
 
     #[test]
@@ -1570,13 +1761,123 @@ mod tests {
 
     #[test]
     fn template_expansion_handles_low_suffix_and_parent() {
-        let preset = default_presets()
-            .into_iter()
-            .find(|p| p.id == "to-mp4-low")
-            .unwrap();
+        let presets = default_presets();
+        let alto = presets.iter().find(|p| p.id == "to-mp4-low-high").unwrap();
+        let medio = presets.iter().find(|p| p.id == "to-mp4-low-medium").unwrap();
+        let baixo = presets.iter().find(|p| p.id == "to-mp4-low-light").unwrap();
+
         let input = Path::new("dir_test").join("clip.mp4");
-        let out = resolve_output_path(&input, &preset, false);
-        assert_eq!(out.file_name().unwrap().to_str().unwrap(), "clip_low.mp4");
+        assert_eq!(
+            resolve_output_path(&input, alto, false).file_name().unwrap().to_str().unwrap(),
+            "clip_low_alto.mp4"
+        );
+        assert_eq!(
+            resolve_output_path(&input, medio, false).file_name().unwrap().to_str().unwrap(),
+            "clip_low_medio.mp4"
+        );
+        assert_eq!(
+            resolve_output_path(&input, baixo, false).file_name().unwrap().to_str().unwrap(),
+            "clip_low_baixo.mp4"
+        );
+    }
+
+    #[test]
+    fn max_size_mb_calculates_bitrate_budget_and_emits_vbv_caps() {
+        let (vk, ak) = compute_target_bitrates_kbps(Some(2.0), 8.0, true, AudioCodec::Aac, Some(96))
+            .expect("budget should be computed");
+        assert_eq!(ak, Some(96));
+        assert!((1650..=1800).contains(&vk), "unexpected video kbps: {vk}");
+
+        // Tight limit on long video clamps audio below requested bitrate
+        let (vk_long, ak_long) =
+            compute_target_bitrates_kbps(Some(2.0), 60.0, true, AudioCodec::Aac, Some(128))
+                .expect("budget should be computed");
+        assert!(ak_long.unwrap() < 96, "audio should clamp for tight budget: {ak_long:?}");
+        assert!(vk_long >= 150 && vk_long <= 220, "unexpected long video kbps: {vk_long}");
+
+        let mut preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "to-mp4-low-medium")
+            .unwrap();
+        preset.max_size_mb = Some(2.0);
+
+        let media = MediaInfo {
+            duration_secs: 8.0,
+            format_name: "mp4".into(),
+            size_bytes: 10_000_000,
+            video: None,
+            audio: None,
+        };
+        let nvenc_gpu = GpuCapabilities {
+            cache_version: 2,
+            ffmpeg_signature: "test".into(),
+            gpu_name: Some("RTX 5060".into()),
+            driver_version: None,
+            primary_vendor: GpuVendor::Nvidia,
+            detected_gpus: Vec::new(),
+            encoders: vec![HardwareEncoder {
+                codec: VideoCodec::H264,
+                ffmpeg_name: "h264_nvenc".into(),
+                vendor: GpuVendor::Nvidia,
+                badge: "NVENC".into(),
+                device_path: None,
+            }],
+        };
+
+        let (_, nv_args) = build_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &preset,
+            &media,
+            &nvenc_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(nv_args.contains(&"-maxrate".to_string()));
+        assert!(nv_args.contains(&"-bufsize".to_string()));
+        assert!(nv_args.contains(&format!("{vk}k")));
+        assert!(!nv_args.iter().any(|a| a.contains("fps=") || a.contains("min(")));
+
+        // Tight 1.0 MB on 8s video (< 1300 kbps) triggers 720p30 auto-downscale
+        preset.max_size_mb = Some(1.0);
+        let (_, tight_args) = build_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &preset,
+            &media,
+            &nvenc_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(tight_args.iter().any(|a| a.contains("fps=30") && a.contains("min(720,ih)")));
+
+        // Ultra-tight 2.0 MB on 60s video (< 300 kbps) triggers 360p24 auto-downscale
+        preset.max_size_mb = Some(2.0);
+        let long_media = MediaInfo {
+            duration_secs: 60.0,
+            format_name: "mp4".into(),
+            size_bytes: 50_000_000,
+            video: None,
+            audio: None,
+        };
+        let (_, ultra_tight_args) = build_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &preset,
+            &long_media,
+            &nvenc_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(ultra_tight_args.iter().any(|a| a.contains("fps=24") && a.contains("min(360,ih)")));
+
+        // Verify remux is disabled when max_size_mb is set
+        let mut remux_preset = default_presets().into_iter().find(|p| p.id == "to-mp4").unwrap();
+        remux_preset.max_size_mb = Some(2.0);
+        assert!(!can_smart_remux(Path::new("in.mkv"), &remux_preset, &media));
     }
 
     #[test]

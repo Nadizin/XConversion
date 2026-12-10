@@ -642,6 +642,9 @@ pub struct Preset {
     /// Optional max height preserving aspect ratio (e.g. 720, 1080; no upscale).
     #[serde(default)]
     pub max_height: Option<u32>,
+    /// Optional target maximum output file size in MB (caps video/audio bitrate automatically by duration).
+    #[serde(default)]
+    pub max_size_mb: Option<f32>,
     /// Output filename template: `(p)` = parent directory with separator, `(f)` = input stem.
     #[serde(default = "default_filename_template")]
     pub filename_template: String,
@@ -758,7 +761,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_version: 2,
+            config_version: 3,
             prefer_gpu: true,
             preferred_gpu_vendor: PreferredGpuVendor::Auto,
             prefer_managed_ffmpeg: true,
@@ -783,18 +786,42 @@ impl AppConfig {
                 Ok(mut cfg) => {
                     if cfg.config_version < 2 {
                         tracing::info!(
-                            "Migrando config v{} -> v2 (presets padrao estilo FileConverter + Video/Audio/Imagem)",
+                            "Migrando config v{} -> v3 (presets padrao estilo FileConverter + Video/Audio/Imagem + low quality 3 niveis)",
                             cfg.config_version
                         );
-                        cfg.config_version = 2;
+                        cfg.config_version = 3;
                         cfg.presets = default_presets();
+                        let active = cfg.installed_extras.clone();
+                        for pack in active {
+                            cfg.activate_extra_pack(pack);
+                        }
+                        let _ = cfg.save(paths);
+                    } else if cfg.config_version == 2 {
+                        tracing::info!(
+                            "Migrando config v2 -> v3 (substituindo To Mp4 (low quality) por subpasta Alto/Medio/Baixo)"
+                        );
+                        cfg.config_version = 3;
+                        let tiered = low_quality_mp4_presets();
+                        if let Some(pos) = cfg.presets.iter().position(|p| p.id == "to-mp4-low") {
+                            cfg.presets.splice(pos..=pos, tiered);
+                        } else if !cfg.presets.iter().any(|p| p.id == "to-mp4-low-high") {
+                            let insert_at = cfg
+                                .presets
+                                .iter()
+                                .position(|p| p.id == "to-mp4")
+                                .map(|i| i + 1)
+                                .unwrap_or(cfg.presets.len());
+                            for (offset, preset) in tiered.into_iter().enumerate() {
+                                cfg.presets.insert(insert_at + offset, preset);
+                            }
+                        }
                         let _ = cfg.save(paths);
                     }
                     return Ok(cfg);
                 }
                 Err(err) => {
                     tracing::warn!(
-                        "Config invalida/legada em {} ({err}); recriando configuracao padrao v2",
+                        "Config invalida/legada em {} ({err}); recriando configuracao padrao v3",
                         path.display()
                     );
                 }
@@ -806,7 +833,7 @@ impl AppConfig {
     }
 
     pub fn reset_presets(&mut self) {
-        self.config_version = 2;
+        self.config_version = 3;
         self.presets = default_presets();
         let active = self.installed_extras.clone();
         for pack in active {
@@ -959,6 +986,7 @@ impl PresetBuilder {
                 None
             },
             max_height: None,
+            max_size_mb: None,
             filename_template: "(p)(f)".into(),
             post_action: PostConversionAction::None,
             output_suffix: None,
@@ -989,6 +1017,7 @@ impl PresetBuilder {
             target_fps: None,
             max_width: None,
             max_height: None,
+            max_size_mb: None,
             filename_template: "(p)(f)".into(),
             post_action: PostConversionAction::None,
             output_suffix: None,
@@ -1019,6 +1048,7 @@ impl PresetBuilder {
             target_fps: None,
             max_width: None,
             max_height: None,
+            max_size_mb: None,
             filename_template: "(p)(f)".into(),
             post_action: PostConversionAction::None,
             output_suffix: None,
@@ -1055,6 +1085,7 @@ impl PresetBuilder {
             target_fps: None,
             max_width: None,
             max_height: None,
+            max_size_mb: None,
             filename_template: "(p)(f)".into(),
             post_action: PostConversionAction::None,
             output_suffix: None,
@@ -1120,17 +1151,40 @@ impl PresetBuilder {
     }
 }
 
-pub fn default_presets() -> Vec<Preset> {
+pub fn low_quality_mp4_presets() -> Vec<Preset> {
     vec![
-        // === Root Video & Audio (exact File Converter order) ===
-        PresetBuilder::video("to-mkv", "To Mkv", OutputFormat::Mkv).build(),
-        PresetBuilder::video("to-mp4", "To Mp4", OutputFormat::Mp4).build(),
-        PresetBuilder::video("to-mp4-low", "To Mp4 (low quality)", OutputFormat::Mp4)
+        PresetBuilder::video("to-mp4-low-high", "Alto", OutputFormat::Mp4)
+            .folder("To Mp4 (low quality)")
+            .quality(18)
+            .audio_kbps(64)
+            .no_remux()
+            .template("(p)(f)_low_alto")
+            .build(),
+        PresetBuilder::video("to-mp4-low-medium", "Medio", OutputFormat::Mp4)
+            .folder("To Mp4 (low quality)")
             .quality(35)
             .audio_kbps(96)
             .no_remux()
-            .template("(p)(f)_low")
+            .template("(p)(f)_low_medio")
             .build(),
+        PresetBuilder::video("to-mp4-low-light", "Baixo", OutputFormat::Mp4)
+            .folder("To Mp4 (low quality)")
+            .quality(55)
+            .audio_kbps(128)
+            .no_remux()
+            .template("(p)(f)_low_baixo")
+            .build(),
+    ]
+}
+
+pub fn default_presets() -> Vec<Preset> {
+    let mut presets = vec![
+        // === Root Video & Audio (exact File Converter order) ===
+        PresetBuilder::video("to-mkv", "To Mkv", OutputFormat::Mkv).build(),
+        PresetBuilder::video("to-mp4", "To Mp4", OutputFormat::Mp4).build(),
+    ];
+    presets.extend(low_quality_mp4_presets());
+    presets.extend(vec![
         PresetBuilder::video("to-webm", "To Webm", OutputFormat::Webm)
             .quality(70)
             .audio_kbps(128)
@@ -1307,7 +1361,8 @@ pub fn default_presets() -> Vec<Preset> {
             .rotate(Rotation::Deg90)
             .template("(p)(f)_rotR")
             .build(),
-    ]
+    ]);
+    presets
 }
 
 pub fn extra_pack_presets(pack: ExtraPackId) -> Vec<Preset> {

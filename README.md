@@ -16,7 +16,7 @@ Conversor universal de arquivos **100% em Rust** inspirado na praticidade instan
    - Usa **`-progress pipe:1`** com drenagem assíncrona separada de `stdout` e `stderr`, eliminando deadlocks de buffer que congelavam a barra de progresso no meio.
    - **Compatibilidade máxima H.264:** `To Mp4` e `To Mkv` garantem saída em **H.264 8-bit (`yuv420p`, profile `high`) + AAC + `+faststart`**, transcodificando automaticamente vídeos vindos em **H.265/HEVC**, **AV1**, **VP9** ou **10-bit** para máxima compatibilidade com qualquer app/player/editor.
    - **Submenu & Presets completos estilo File Converter (Vídeo + Áudio + Imagem):**
-     - **Vídeo & Áudio:** `To Mkv`, `To Mp4`, `To Mp4 (low quality)` (compressão agressiva real), `To Webm`, `To Ogv`, `To Avi`, `To Gif`, `To Gif (low quality)`, `To Ogg`, `To Flac`, `To Wav`, `To Mp3`, `To Aac`.
+     - **Vídeo & Áudio:** `To Mkv`, `To Mp4`, **`To Mp4 (low quality) → [Alto, Medio, Baixo]`** (3 níveis de compressão editáveis + opção de **Limite de Tamanho Máximo (MB)** em qualquer preset de vídeo), `To Webm`, `To Ogv`, `To Avi`, `To Gif`, `To Gif (low quality)`, `To Ogg`, `To Flac`, `To Wav`, `To Mp3`, `To Aac`.
      - **Imagens (100% nativo em Rust, instantâneo sem FFmpeg):** `To Png`, `To Webp`, `To Avif`, `To Jpg`, `To Jpg (low quality)`, `To Ico`, `To Bmp`, `To Tiff` (com entrada inclusive para `.svg`).
      - **Subpastas organizadas:** `Scale 75%`, `Scale 50%`, `Scale 25%`, `Scale 720p`, `Scale 1080p`, `Rotate left`, `Rotate right` e `Configure presets...`.
    - **Smart Remux seguro:** só faz `-c copy` instantâneo quando a entrada já é estritamente **H.264 8-bit + AAC/MP3** (e sem redução de qualidade/escala/rotação).

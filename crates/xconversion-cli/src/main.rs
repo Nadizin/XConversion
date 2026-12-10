@@ -84,13 +84,18 @@ async fn main() -> Result<()> {
             println!("Presets disponiveis em {}:\n", paths.config_file().display());
             for p in &config.presets {
                 let status = if p.enabled { "ON " } else { "OFF" };
+                let max_sz = p
+                    .max_size_mb
+                    .map(|mb| format!(" | max={mb:.1}MB"))
+                    .unwrap_or_default();
                 println!(
-                    "  [{status}] {:<18} | {:<32} | .{} | {}% | {} (remux={})",
+                    "  [{status}] {:<18} | {:<36} | .{} | {}% | {}{} (remux={})",
                     p.id,
                     p.display_sidebar_name(),
                     p.output_extension,
                     p.quality_percent,
                     p.resolution_label(),
+                    max_sz,
                     p.allow_remux
                 );
             }

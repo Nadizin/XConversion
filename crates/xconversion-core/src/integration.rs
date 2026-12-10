@@ -370,8 +370,16 @@ mod linux_impl {
         let kio_dir = home.join(".local/share/kio/servicemenus");
         std::fs::create_dir_all(&kio_dir)?;
         let action_ids: Vec<String> = enabled_presets.iter().map(|p| p.id.clone()).collect();
+        let has_extra_docs = enabled_presets
+            .iter()
+            .any(|p| matches!(p.category.as_str(), "Document" | "Data" | "Archive"));
+        let mime_types = if has_extra_docs {
+            "video/*;audio/*;image/*;text/*;application/*;"
+        } else {
+            "video/*;audio/*;image/*;"
+        };
         let mut dolphin = format!(
-            "[Desktop Entry]\nType=Service\nMimeType=video/*;audio/*;image/*;\nActions={};\nX-KDE-Submenu=XConversion\n\n",
+            "[Desktop Entry]\nType=Service\nMimeType={mime_types}\nActions={};\nX-KDE-Submenu=XConversion\n\n",
             action_ids.join(";")
         );
         for p in &enabled_presets {

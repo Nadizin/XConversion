@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use xconversion_core::converter::{format_bytes, format_duration, validate_input_file};
 use xconversion_core::{
     AppConfig, AppPaths, ConversionEvent, ConversionJob, ConversionManager, EngineManager,
-    GpuCapabilities, OsIntegration,
+    ExtraPackId, ExtrasManager, GpuCapabilities, OsIntegration,
 };
 
 #[derive(Parser)]
@@ -48,6 +48,21 @@ enum Commands {
     },
     /// Remove o menu de contexto do sistema
     UninstallMenu,
+    /// Gerencia pacotes opcionais de conversao (documents, data, archives, office)
+    Extras {
+        #[command(subcommand)]
+        action: ExtrasCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExtrasCmd {
+    /// Lista pacotes opcionais e status das dependencias
+    List,
+    /// Instala dependencias (se necessario) e ativa presets extras
+    Install { pack: String },
+    /// Remove presets extras e desfaz menu para esses formatos
+    Remove { pack: String },
 }
 
 #[tokio::main]
@@ -61,7 +76,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let paths = AppPaths::resolve()?;
-    let config = AppConfig::load_or_create(&paths)?;
+    let mut config = AppConfig::load_or_create(&paths)?;
     let engine = EngineManager::new(paths.clone());
 
     match cli.command {
@@ -276,6 +291,68 @@ async fn main() -> Result<()> {
         Commands::UninstallMenu => {
             let msg = OsIntegration::uninstall(&config)?;
             println!("{msg}");
+        }
+        Commands::Extras { action } => {
+            let mgr = ExtrasManager::new(paths.clone());
+            let app_exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| {
+                    p.parent().map(|d| {
+                        d.join(if cfg!(windows) {
+                            "xconversion.exe"
+                        } else {
+                            "xconversion"
+                        })
+                    })
+                })
+                .unwrap_or_else(|| PathBuf::from("xconversion"));
+
+            match action {
+                ExtrasCmd::List => {
+                    for st in mgr.status_all(&config) {
+                        let flag = if st.installed { "ATIVO" } else { "OFF  " };
+                        println!(
+                            "  [{flag}] {:<10} | {} ({}) -> {}",
+                            st.id.slug(),
+                            st.id.title(),
+                            st.id.formats_summary(),
+                            st.detail
+                        );
+                    }
+                }
+                ExtrasCmd::Install { pack } => {
+                    let pack_id = ExtraPackId::from_slug(&pack).ok_or_else(|| {
+                        anyhow!("Pacote desconhecido '{pack}'. Use: documents, data, archives, office")
+                    })?;
+                    let msg = mgr
+                        .install_pack(pack_id, &mut config, &app_exe, |prog| {
+                            if let Some(total) = prog.total_bytes {
+                                let pct = prog.fraction() * 100.0;
+                                print!(
+                                    "\r  {} {:.1}% ({} / {}) [{}/s]    ",
+                                    prog.stage,
+                                    pct,
+                                    format_bytes(prog.downloaded_bytes),
+                                    format_bytes(total),
+                                    format_bytes(prog.speed_bps)
+                                );
+                            } else {
+                                print!("\r  {}    ", prog.stage);
+                            }
+                            use std::io::Write;
+                            let _ = std::io::stdout().flush();
+                        })
+                        .await?;
+                    println!("\n{msg}");
+                }
+                ExtrasCmd::Remove { pack } => {
+                    let pack_id = ExtraPackId::from_slug(&pack).ok_or_else(|| {
+                        anyhow!("Pacote desconhecido '{pack}'. Use: documents, data, archives, office")
+                    })?;
+                    let msg = mgr.remove_pack(pack_id, &mut config, &app_exe)?;
+                    println!("{msg}");
+                }
+            }
         }
     }
 

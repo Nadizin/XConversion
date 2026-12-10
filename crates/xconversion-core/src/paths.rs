@@ -72,4 +72,19 @@ impl AppPaths {
             self.ffmpeg_dir().join("ffprobe")
         }
     }
+
+    pub fn pandoc_dir(&self) -> PathBuf {
+        self.engines_dir.join("pandoc")
+    }
+
+    pub fn pandoc_bin(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            self.pandoc_dir().join("pandoc.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            self.pandoc_dir().join("pandoc")
+        }
+    }
 }

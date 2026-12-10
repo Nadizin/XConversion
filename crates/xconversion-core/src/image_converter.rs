@@ -120,7 +120,7 @@ pub fn convert_image_native(input: &Path, output: &Path, preset: &Preset) -> Res
     Ok(())
 }
 
-fn decode_image(input: &Path) -> Result<DynamicImage> {
+pub(crate) fn decode_image(input: &Path) -> Result<DynamicImage> {
     let ext = input
         .extension()
         .and_then(|e| e.to_str())
@@ -155,7 +155,7 @@ fn decode_svg(input: &Path) -> Result<DynamicImage> {
 }
 
 /// Composites transparent pixels onto solid white (#FFFFFF) for formats without alpha (JPG/BMP).
-fn flatten_alpha_white(img: &DynamicImage) -> image::RgbImage {
+pub(crate) fn flatten_alpha_white(img: &DynamicImage) -> image::RgbImage {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut rgb = image::RgbImage::new(w, h);

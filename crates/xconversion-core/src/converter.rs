@@ -9,10 +9,17 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::config::{
-    AppConfig, AudioCodec, OutputFormat, PostConversionAction, Preset, Rotation, VideoCodec,
+    AppConfig, AudioCodec, EngineKind, OutputFormat, PostConversionAction, Preset, Rotation,
+    VideoCodec,
 };
+use crate::extra_converters::{
+    convert_archive_native, convert_data_native, convert_image_to_pdf_native,
+    convert_with_libreoffice, convert_with_pandoc,
+};
+use crate::extras::ExtrasManager;
 use crate::gpu::{GpuCapabilities, GpuVendor};
-use crate::image_converter::{can_convert_natively, convert_image_native};
+use crate::image_converter::{can_convert_natively, can_decode_natively, convert_image_native};
+use crate::paths::AppPaths;
 use crate::probe::{probe_media, MediaInfo};
 
 #[cfg(windows)]
@@ -22,6 +29,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub enum ConversionBackend {
     Remux,
     NativeRust { label: String },
+    ExternalTool { label: String },
     Gpu { label: String, encoder: String },
     Cpu { encoder: String },
     CpuFallback { encoder: String, gpu_error: String },
@@ -32,6 +40,7 @@ impl ConversionBackend {
         match self {
             ConversionBackend::Remux => "REMUX".into(),
             ConversionBackend::NativeRust { label } => label.clone(),
+            ConversionBackend::ExternalTool { label } => label.clone(),
             ConversionBackend::Gpu { label, .. } => label.clone(),
             ConversionBackend::Cpu { .. } => "CPU".into(),
             ConversionBackend::CpuFallback { .. } => "CPU FALLBACK".into(),
@@ -134,8 +143,13 @@ impl ConversionManager {
     }
 
     pub fn needs_ffmpeg(jobs: &[ConversionJob]) -> bool {
-        jobs.iter()
-            .any(|j| !can_convert_natively(&j.input, &j.preset))
+        jobs.iter().any(|j| {
+            let cat = j.preset.category.as_str();
+            if matches!(cat, "Data" | "Archive" | "Document") {
+                return false;
+            }
+            !can_convert_natively(&j.input, &j.preset)
+        })
     }
 
     pub async fn run_batch(
@@ -206,6 +220,101 @@ async fn execute_single_job(
 ) {
     let started_at = std::time::Instant::now();
     let input_size = std::fs::metadata(&job.input).map(|m| m.len()).unwrap_or(0);
+
+    // 0. Extra Categories: Structured Data, Archives, Documents/Office/PDF
+    if matches!(job.preset.category.as_str(), "Data" | "Archive" | "Document") {
+        let backend = if job.preset.category == "Data"
+            || job.preset.category == "Archive"
+            || (job.preset.output_format == OutputFormat::Pdf && can_decode_natively(&job.input))
+        {
+            ConversionBackend::NativeRust {
+                label: "RUST NATIVO".into(),
+            }
+        } else if job.preset.engine == EngineKind::External("pandoc".into()) {
+            ConversionBackend::ExternalTool {
+                label: "PANDOC".into(),
+            }
+        } else {
+            ConversionBackend::ExternalTool {
+                label: "LIBREOFFICE".into(),
+            }
+        };
+
+        let _ = tx.send(ConversionEvent::Started {
+            job_id: job.id,
+            backend: backend.clone(),
+            duration_secs: 0.0,
+        });
+
+        let inp = job.input.clone();
+        let out = output.clone();
+        let preset_clone = job.preset.clone();
+
+        let res: Result<()> = async {
+            match job.preset.category.as_str() {
+                "Data" => {
+                    tokio::task::spawn_blocking(move || convert_data_native(&inp, &out, &preset_clone))
+                        .await
+                        .map_err(|e| anyhow!("Erro na thread de dados: {e}"))?
+                }
+                "Archive" => {
+                    tokio::task::spawn_blocking(move || convert_archive_native(&inp, &out, &preset_clone))
+                        .await
+                        .map_err(|e| anyhow!("Erro na thread de compactacao: {e}"))?
+                }
+                _ => {
+                    if job.preset.output_format == OutputFormat::Pdf && can_decode_natively(&inp) {
+                        let q = preset_clone.quality_percent;
+                        tokio::task::spawn_blocking(move || convert_image_to_pdf_native(&inp, &out, q))
+                            .await
+                            .map_err(|e| anyhow!("Erro na thread PDF: {e}"))?
+                    } else if job.preset.engine == EngineKind::External("pandoc".into()) {
+                        let paths = AppPaths::resolve()?;
+                        let mgr = ExtrasManager::new(paths);
+                        let pandoc = mgr.resolve_pandoc().ok_or_else(|| {
+                            anyhow!("Pandoc nao encontrado. Instale o pacote 'Texto, Markdown & Documentos' na aba Extras & Codecs.")
+                        })?;
+                        convert_with_pandoc(&pandoc, &inp, &out, &preset_clone).await
+                    } else {
+                        let paths = AppPaths::resolve()?;
+                        let mgr = ExtrasManager::new(paths);
+                        let soffice = mgr.resolve_libreoffice().ok_or_else(|| {
+                            anyhow!("LibreOffice nao encontrado. Instale o pacote 'Office & PDF' na aba Extras & Codecs.")
+                        })?;
+                        convert_with_libreoffice(&soffice, &inp, &out, &preset_clone.output_extension)
+                            .await
+                    }
+                }
+            }
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                let output_size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                let _ = apply_post_action(&job.input, job.preset.post_action);
+                let _ = tx.send(ConversionEvent::Completed {
+                    job_id: job.id,
+                    result: ConversionResult {
+                        input: job.input,
+                        output,
+                        backend,
+                        elapsed_secs: started_at.elapsed().as_secs_f64(),
+                        input_size_bytes: input_size,
+                        output_size_bytes: output_size,
+                    },
+                });
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&output);
+                let _ = tx.send(ConversionEvent::Failed {
+                    job_id: job.id,
+                    error: format!("{err:#}"),
+                });
+            }
+        }
+        return;
+    }
 
     // 1. Pure-Rust Instant Image Pipeline (PNG/JPG/WebP/ICO/BMP/TIFF/SVG)
     if can_convert_natively(&job.input, &job.preset) {

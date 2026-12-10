@@ -40,6 +40,87 @@ pub enum AudioCodec {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraPackId {
+    DocumentsText,
+    DataStructured,
+    Archives,
+    OfficePdf,
+}
+
+impl ExtraPackId {
+    pub const ALL: &'static [ExtraPackId] = &[
+        ExtraPackId::DocumentsText,
+        ExtraPackId::DataStructured,
+        ExtraPackId::Archives,
+        ExtraPackId::OfficePdf,
+    ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            ExtraPackId::DocumentsText => "documents",
+            ExtraPackId::DataStructured => "data",
+            ExtraPackId::Archives => "archives",
+            ExtraPackId::OfficePdf => "office",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "documents" | "documents_text" | "text" | "pandoc" => Some(ExtraPackId::DocumentsText),
+            "data" | "data_structured" => Some(ExtraPackId::DataStructured),
+            "archives" | "archive" | "zip" => Some(ExtraPackId::Archives),
+            "office" | "office_pdf" | "pdf" | "libreoffice" => Some(ExtraPackId::OfficePdf),
+            _ => None,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ExtraPackId::DocumentsText => "Texto, Markdown & Documentos",
+            ExtraPackId::DataStructured => "Dados & Configuracoes",
+            ExtraPackId::Archives => "Arquivos Compactados",
+            ExtraPackId::OfficePdf => "Office & PDF",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            ExtraPackId::DocumentsText => {
+                "Baixa o Pandoc oficial (~40 MB) sob demanda para converter textos e documentos."
+            }
+            ExtraPackId::DataStructured => {
+                "100% nativo em Rust (0 MB extra) — converte arquivos estruturados na hora."
+            }
+            ExtraPackId::Archives => {
+                "100% nativo em Rust (0 MB extra) — reempacota arquivos compactados localmente."
+            }
+            ExtraPackId::OfficePdf => {
+                "Imagem -> PDF nativo em Rust + documentos Office via LibreOffice (winget/sistema)."
+            }
+        }
+    }
+
+    pub fn dependency_label(self) -> &'static str {
+        match self {
+            ExtraPackId::DocumentsText => "Pandoc (~40 MB, download automatico)",
+            ExtraPackId::DataStructured => "Rust Nativo (0 MB)",
+            ExtraPackId::Archives => "Rust Nativo (0 MB)",
+            ExtraPackId::OfficePdf => "LibreOffice (winget no Windows / pacote no Linux)",
+        }
+    }
+
+    pub fn formats_summary(self) -> &'static str {
+        match self {
+            ExtraPackId::DocumentsText => "MD, TXT, HTML, DOCX, EPUB, ODT, RTF, TEX, RST",
+            ExtraPackId::DataStructured => "JSON, YAML, TOML, CSV",
+            ExtraPackId::Archives => "ZIP, TAR.GZ, 7Z (entrada inclui TAR/TGZ)",
+            ExtraPackId::OfficePdf => "PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, Imagem -> PDF",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputFormat {
@@ -62,6 +143,27 @@ pub enum OutputFormat {
     Ico,
     Bmp,
     Tiff,
+    // Extra: Documents & Text
+    Html,
+    Docx,
+    Markdown,
+    Txt,
+    Epub,
+    Odt,
+    Rtf,
+    Pdf,
+    // Extra: Office
+    Xlsx,
+    Pptx,
+    // Extra: Data
+    Json,
+    Yaml,
+    Toml,
+    Csv,
+    // Extra: Archives
+    Zip,
+    TarGz,
+    SevenZ,
 }
 
 impl OutputFormat {
@@ -85,6 +187,23 @@ impl OutputFormat {
         OutputFormat::Ico,
         OutputFormat::Bmp,
         OutputFormat::Tiff,
+        OutputFormat::Html,
+        OutputFormat::Docx,
+        OutputFormat::Markdown,
+        OutputFormat::Txt,
+        OutputFormat::Epub,
+        OutputFormat::Odt,
+        OutputFormat::Rtf,
+        OutputFormat::Pdf,
+        OutputFormat::Xlsx,
+        OutputFormat::Pptx,
+        OutputFormat::Json,
+        OutputFormat::Yaml,
+        OutputFormat::Toml,
+        OutputFormat::Csv,
+        OutputFormat::Zip,
+        OutputFormat::TarGz,
+        OutputFormat::SevenZ,
     ];
 
     pub fn label(self) -> &'static str {
@@ -108,6 +227,23 @@ impl OutputFormat {
             OutputFormat::Ico => "Ico",
             OutputFormat::Bmp => "Bmp",
             OutputFormat::Tiff => "Tiff",
+            OutputFormat::Html => "Html",
+            OutputFormat::Docx => "Docx",
+            OutputFormat::Markdown => "Markdown",
+            OutputFormat::Txt => "Txt",
+            OutputFormat::Epub => "Epub",
+            OutputFormat::Odt => "Odt",
+            OutputFormat::Rtf => "Rtf",
+            OutputFormat::Pdf => "Pdf",
+            OutputFormat::Xlsx => "Xlsx",
+            OutputFormat::Pptx => "Pptx",
+            OutputFormat::Json => "Json",
+            OutputFormat::Yaml => "Yaml",
+            OutputFormat::Toml => "Toml",
+            OutputFormat::Csv => "Csv",
+            OutputFormat::Zip => "Zip",
+            OutputFormat::TarGz => "Tar.Gz",
+            OutputFormat::SevenZ => "7z",
         }
     }
 
@@ -132,6 +268,23 @@ impl OutputFormat {
             OutputFormat::Ico => "ico",
             OutputFormat::Bmp => "bmp",
             OutputFormat::Tiff => "tiff",
+            OutputFormat::Html => "html",
+            OutputFormat::Docx => "docx",
+            OutputFormat::Markdown => "md",
+            OutputFormat::Txt => "txt",
+            OutputFormat::Epub => "epub",
+            OutputFormat::Odt => "odt",
+            OutputFormat::Rtf => "rtf",
+            OutputFormat::Pdf => "pdf",
+            OutputFormat::Xlsx => "xlsx",
+            OutputFormat::Pptx => "pptx",
+            OutputFormat::Json => "json",
+            OutputFormat::Yaml => "yaml",
+            OutputFormat::Toml => "toml",
+            OutputFormat::Csv => "csv",
+            OutputFormat::Zip => "zip",
+            OutputFormat::TarGz => "tar.gz",
+            OutputFormat::SevenZ => "7z",
         }
     }
 
@@ -156,6 +309,20 @@ impl OutputFormat {
             | OutputFormat::Ico
             | OutputFormat::Bmp
             | OutputFormat::Tiff => "Image",
+            OutputFormat::Html
+            | OutputFormat::Docx
+            | OutputFormat::Markdown
+            | OutputFormat::Txt
+            | OutputFormat::Epub
+            | OutputFormat::Odt
+            | OutputFormat::Rtf
+            | OutputFormat::Pdf
+            | OutputFormat::Xlsx
+            | OutputFormat::Pptx => "Document",
+            OutputFormat::Json | OutputFormat::Yaml | OutputFormat::Toml | OutputFormat::Csv => {
+                "Data"
+            }
+            OutputFormat::Zip | OutputFormat::TarGz | OutputFormat::SevenZ => "Archive",
         }
     }
 
@@ -188,7 +355,24 @@ impl OutputFormat {
             | OutputFormat::Webp
             | OutputFormat::Ico
             | OutputFormat::Bmp
-            | OutputFormat::Tiff => EngineKind::NativeRust,
+            | OutputFormat::Tiff
+            | OutputFormat::Json
+            | OutputFormat::Yaml
+            | OutputFormat::Toml
+            | OutputFormat::Csv
+            | OutputFormat::Zip
+            | OutputFormat::TarGz
+            | OutputFormat::SevenZ => EngineKind::NativeRust,
+            OutputFormat::Html
+            | OutputFormat::Docx
+            | OutputFormat::Markdown
+            | OutputFormat::Txt
+            | OutputFormat::Epub
+            | OutputFormat::Odt
+            | OutputFormat::Rtf => EngineKind::External("pandoc".into()),
+            OutputFormat::Pdf | OutputFormat::Xlsx | OutputFormat::Pptx => {
+                EngineKind::External("libreoffice".into())
+            }
             _ => EngineKind::Ffmpeg,
         }
     }
@@ -415,6 +599,9 @@ pub struct Preset {
     /// Backward-compat optional suffix (prefer `filename_template`).
     #[serde(default)]
     pub output_suffix: Option<String>,
+    /// Optional extra pack this preset belongs to (None for built-in Video/Audio/Image).
+    #[serde(default)]
+    pub extra_pack: Option<ExtraPackId>,
 }
 
 impl Preset {
@@ -510,6 +697,8 @@ pub struct AppConfig {
     pub auto_close_on_success: bool,
     pub auto_close_delay_ms: u64,
     pub overwrite_existing: bool,
+    #[serde(default)]
+    pub installed_extras: Vec<ExtraPackId>,
     pub presets: Vec<Preset>,
 }
 
@@ -523,6 +712,7 @@ impl Default for AppConfig {
             auto_close_on_success: true,
             auto_close_delay_ms: 1500,
             overwrite_existing: false,
+            installed_extras: Vec::new(),
             presets: default_presets(),
         }
     }
@@ -564,6 +754,26 @@ impl AppConfig {
     pub fn reset_presets(&mut self) {
         self.config_version = 2;
         self.presets = default_presets();
+        let active = self.installed_extras.clone();
+        for pack in active {
+            self.activate_extra_pack(pack);
+        }
+    }
+
+    pub fn activate_extra_pack(&mut self, pack: ExtraPackId) {
+        if !self.installed_extras.contains(&pack) {
+            self.installed_extras.push(pack);
+        }
+        for preset in extra_pack_presets(pack) {
+            if !self.presets.iter().any(|p| p.id == preset.id) {
+                self.presets.push(preset);
+            }
+        }
+    }
+
+    pub fn deactivate_extra_pack(&mut self, pack: ExtraPackId) {
+        self.installed_extras.retain(|&p| p != pack);
+        self.presets.retain(|p| p.extra_pack != Some(pack));
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
@@ -610,6 +820,15 @@ pub fn all_known_input_groups() -> Vec<(&'static str, &'static [&'static str])> 
                 "tga", "tif", "tiff", "webp",
             ],
         ),
+        (
+            "Documents",
+            &[
+                "doc", "docx", "epub", "htm", "html", "md", "odp", "ods", "odt", "ppt", "pptx",
+                "rst", "rtf", "tex", "txt", "xls", "xlsx",
+            ],
+        ),
+        ("Data", &["csv", "json", "toml", "yaml", "yml"]),
+        ("Archives", &["7z", "gz", "tar", "tgz", "zip"]),
     ]
 }
 
@@ -689,6 +908,7 @@ impl PresetBuilder {
             filename_template: "(p)(f)".into(),
             post_action: PostConversionAction::None,
             output_suffix: None,
+            extra_pack: None,
         })
     }
 
@@ -718,6 +938,7 @@ impl PresetBuilder {
             filename_template: "(p)(f)".into(),
             post_action: PostConversionAction::None,
             output_suffix: None,
+            extra_pack: None,
         })
     }
 
@@ -747,6 +968,43 @@ impl PresetBuilder {
             filename_template: "(p)(f)".into(),
             post_action: PostConversionAction::None,
             output_suffix: None,
+            extra_pack: None,
+        })
+    }
+
+    fn extra(
+        id: &str,
+        name: &str,
+        fmt: OutputFormat,
+        pack: ExtraPackId,
+        inputs: Vec<String>,
+    ) -> Self {
+        Self(Preset {
+            id: id.into(),
+            name: name.into(),
+            folder_path: Vec::new(),
+            category: fmt.category().into(),
+            engine: fmt.default_engine(),
+            enabled: true,
+            input_extensions: inputs,
+            output_extension: fmt.extension().into(),
+            output_format: fmt,
+            video_codec: VideoCodec::None,
+            audio_enabled: false,
+            audio_codec: AudioCodec::None,
+            quality_percent: 85,
+            encoding_speed: EncodingSpeed::Medium,
+            scale_percent: 100,
+            rotation: Rotation::None,
+            allow_remux: false,
+            audio_bitrate_kbps: None,
+            target_fps: None,
+            max_width: None,
+            max_height: None,
+            filename_template: "(p)(f)".into(),
+            post_action: PostConversionAction::None,
+            output_suffix: None,
+            extra_pack: Some(pack),
         })
     }
 
@@ -996,4 +1254,77 @@ pub fn default_presets() -> Vec<Preset> {
             .template("(p)(f)_rotR")
             .build(),
     ]
+}
+
+pub fn extra_pack_presets(pack: ExtraPackId) -> Vec<Preset> {
+    match pack {
+        ExtraPackId::DocumentsText => {
+            let doc_inputs: Vec<String> = [
+                "md", "txt", "html", "htm", "docx", "rtf", "odt", "epub", "rst", "tex",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            vec![
+                PresetBuilder::extra("extra-to-html", "To Html", OutputFormat::Html, pack, doc_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-docx", "To Docx", OutputFormat::Docx, pack, doc_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-md", "To Markdown", OutputFormat::Markdown, pack, doc_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-txt", "To Txt", OutputFormat::Txt, pack, doc_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-epub", "To Epub", OutputFormat::Epub, pack, doc_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-odt", "To Odt", OutputFormat::Odt, pack, doc_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-rtf", "To Rtf", OutputFormat::Rtf, pack, doc_inputs).build(),
+            ]
+        }
+        ExtraPackId::DataStructured => {
+            let data_inputs: Vec<String> = ["json", "yaml", "yml", "toml", "csv"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            vec![
+                PresetBuilder::extra("extra-to-json", "To Json", OutputFormat::Json, pack, data_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-yaml", "To Yaml", OutputFormat::Yaml, pack, data_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-toml", "To Toml", OutputFormat::Toml, pack, data_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-csv", "To Csv", OutputFormat::Csv, pack, data_inputs).build(),
+            ]
+        }
+        ExtraPackId::Archives => {
+            let arch_inputs: Vec<String> = ["zip", "tar", "gz", "tgz", "7z"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            vec![
+                PresetBuilder::extra("extra-to-zip", "To Zip", OutputFormat::Zip, pack, arch_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-targz", "To Tar.Gz", OutputFormat::TarGz, pack, arch_inputs.clone()).build(),
+                PresetBuilder::extra("extra-to-7z", "To 7z", OutputFormat::SevenZ, pack, arch_inputs).build(),
+            ]
+        }
+        ExtraPackId::OfficePdf => {
+            let pdf_inputs: Vec<String> = [
+                "docx", "doc", "xlsx", "xls", "pptx", "ppt", "odt", "ods", "odp", "rtf", "txt",
+                "html", "png", "jpg", "jpeg", "webp", "bmp",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let doc_office_inputs: Vec<String> = ["doc", "odt", "rtf", "txt"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let sheet_inputs: Vec<String> = ["ods", "csv", "xls"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let slide_inputs: Vec<String> = ["odp", "ppt"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+
+            vec![
+                PresetBuilder::extra("extra-to-pdf", "To Pdf", OutputFormat::Pdf, pack, pdf_inputs).build(),
+                PresetBuilder::extra("extra-office-docx", "To Docx (Office)", OutputFormat::Docx, pack, doc_office_inputs).build(),
+                PresetBuilder::extra("extra-office-xlsx", "To Xlsx", OutputFormat::Xlsx, pack, sheet_inputs).build(),
+                PresetBuilder::extra("extra-office-pptx", "To Pptx", OutputFormat::Pptx, pack, slide_inputs).build(),
+            ]
+        }
+    }
 }

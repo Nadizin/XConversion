@@ -15,12 +15,16 @@ tracing.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
 zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+serde_yml.workspace = true
+csv.workspace = true
+sevenz-rust.workspace = true
 image.workspace = true
 resvg.workspace = true
 trash.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-tar.workspace = true
 xz2.workspace = true
 
 [target.'cfg(windows)'.dependencies]

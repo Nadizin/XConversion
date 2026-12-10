@@ -15,6 +15,11 @@ Conversor universal de arquivos **100% em Rust** inspirado na praticidade instan
      - **Imagens (100% nativo em Rust, instantâneo sem FFmpeg):** `To Png`, `To Webp`, `To Avif`, `To Jpg`, `To Jpg (low quality)`, `To Ico`, `To Bmp`, `To Tiff` (com entrada inclusive para `.svg`).
      - **Subpastas organizadas:** `Scale 75%`, `Scale 50%`, `Scale 25%`, `Scale 720p`, `Scale 1080p`, `Rotate left`, `Rotate right` e `Configure presets...`.
    - **Smart Remux seguro:** só faz `-c copy` instantâneo quando a entrada já é estritamente **H.264 8-bit + AAC/MP3** (e sem redução de qualidade/escala/rotação).
+   - **Extras & Codecs Sob Demanda (Opcional nas Configurações):** por padrão, mantém apenas Vídeo, Áudio e Imagem para não poluir seu menu. Na aba **Extras & Codecs** você pode baixar/ativar quando quiser:
+     - **Texto, Markdown & Documentos (Pandoc):** `MD`, `TXT`, `HTML`, `DOCX`, `EPUB`, `ODT`, `RTF`
+     - **Dados & Configurações (Rust Nativo):** `JSON`, `YAML`, `TOML`, `CSV`
+     - **Arquivos Compactados (Rust Nativo):** `ZIP`, `TAR.GZ`, `7Z`
+     - **Office & PDF:** Imagem → PDF nativo em Rust + documentos Office via LibreOffice (`PDF`, `DOCX`, `XLSX`, `PPTX`)
    - **Fallback automático para CPU:** se qualquer vídeo/filtro incompatível falhar na GPU, o motor cai automaticamente para `libx264`/`libx265`/`libsvtav1` sem interromper seu lote.
 3. **Interface AMOLED Nativa (`iced` + `tiny-skia`):** abre instantaneamente (~30–50 ms), usa ~15–25 MB de RAM enquanto converte e não disputa contexto/VRAM da GPU com o NVENC.
 4. **Multiplataforma (Windows + Linux):**

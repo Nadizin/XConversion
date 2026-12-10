@@ -19,8 +19,8 @@ use xconversion_core::converter::{
 use xconversion_core::{
     all_known_input_groups, AppConfig, AppPaths, ConversionBackend, ConversionEvent,
     ConversionJob, ConversionManager, DownloadProgress, EncodingSpeed, EngineKind, EngineManager,
-    EngineStatus, GpuCapabilities, IntegrationStatus, OsIntegration, OutputFormat,
-    PostConversionAction, Preset, ProgressMetrics, Rotation,
+    EngineStatus, ExtraPackId, ExtraPackStatus, ExtrasManager, GpuCapabilities, IntegrationStatus,
+    OsIntegration, OutputFormat, PostConversionAction, Preset, ProgressMetrics, Rotation,
 };
 
 #[derive(Parser, Debug, Clone)]
@@ -52,6 +52,7 @@ enum AppMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DashTab {
     ConversionPresets,
+    Extras,
     Converter,
     Application,
 }
@@ -92,6 +93,13 @@ enum WorkerSignal {
         engine: EngineStatus,
         gpu: Option<GpuCapabilities>,
         integration: IntegrationStatus,
+        extras: Vec<ExtraPackStatus>,
+    },
+    ExtrasUpdated {
+        config: AppConfig,
+        statuses: Vec<ExtraPackStatus>,
+        integration: IntegrationStatus,
+        message: String,
     },
     InfoBanner(String),
 }
@@ -145,6 +153,10 @@ enum Message {
     RemoveEngine,
     InstallMenu,
     UninstallMenu,
+    // Extras & Codecs tab
+    InstallExtraPack(ExtraPackId),
+    RemoveExtraPack(ExtraPackId),
+    DismissExtrasNotice,
 }
 
 struct XConversionApp {
@@ -168,10 +180,12 @@ struct XConversionApp {
     // Quick converter state
     pending_files: Vec<PathBuf>,
     quick_preset_id: String,
-    // Application tab state
+    // Application & Extras tab state
     engine_status: Option<EngineStatus>,
     gpu_caps: Option<GpuCapabilities>,
     integration_status: IntegrationStatus,
+    extras_statuses: Vec<ExtraPackStatus>,
+    dismiss_extras_notice: bool,
 }
 
 impl XConversionApp {
@@ -180,6 +194,7 @@ impl XConversionApp {
         let config = AppConfig::load_or_create(&paths).unwrap_or_default();
         let (tx, rx) = mpsc::unbounded_channel();
         let integration_status = OsIntegration::status();
+        let extras_statuses = ExtrasManager::new(paths.clone()).status_all(&config);
 
         let first_preset_id = config
             .presets
@@ -217,6 +232,8 @@ impl XConversionApp {
             engine_status: None,
             gpu_caps: None,
             integration_status,
+            extras_statuses,
+            dismiss_extras_notice: false,
         };
 
         if let Some((preset_id, files)) = auto_start {
@@ -263,6 +280,7 @@ impl XConversionApp {
     fn spawn_refresh_status(&self, force_reprobe: bool) {
         let paths = self.paths.clone();
         let prefer_managed = self.config.prefer_managed_ffmpeg;
+        let config_snap = self.config.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let mgr = EngineManager::new(paths.clone());
@@ -287,10 +305,12 @@ impl XConversionApp {
                 None
             };
             let integration = OsIntegration::status();
+            let extras = ExtrasManager::new(paths).status_all(&config_snap);
             let _ = tx.send(WorkerSignal::StatusRefreshed {
                 engine,
                 gpu,
                 integration,
+                extras,
             });
         });
     }
@@ -425,7 +445,7 @@ impl XConversionApp {
             }
             Message::SwitchTab(tab) => {
                 self.tab = tab;
-                if tab == DashTab::Application {
+                if matches!(tab, DashTab::Application | DashTab::Extras) {
                     self.spawn_refresh_status(false);
                 }
             }
@@ -518,6 +538,7 @@ impl XConversionApp {
                     filename_template: "(p)(f)_custom".into(),
                     post_action: PostConversionAction::None,
                     output_suffix: None,
+                    extra_pack: None,
                 };
                 preset.sync_from_output_format(OutputFormat::Mp4);
                 self.config.presets.push(preset);
@@ -530,6 +551,7 @@ impl XConversionApp {
                     let n = self.config.presets.len() + 1;
                     copy.id = format!("{}-copy-{n}", copy.id);
                     copy.name = format!("{} (Copy)", copy.name);
+                    copy.extra_pack = None;
                     let insert_at = self.selected_preset_idx + 1;
                     self.config.presets.insert(insert_at, copy);
                     self.selected_preset_idx = insert_at;
@@ -778,10 +800,12 @@ impl XConversionApp {
                             } else {
                                 None
                             };
+                            let extras = ExtrasManager::new(paths.clone()).status_all(&AppConfig::load_or_create(&paths).unwrap_or_default());
                             let _ = tx.send(WorkerSignal::StatusRefreshed {
                                 engine,
                                 gpu,
                                 integration: OsIntegration::status(),
+                                extras,
                             });
                             let _ = tx.send(WorkerSignal::InfoBanner(
                                 "FFmpeg atualizado e GPU verificada com sucesso!".into(),
@@ -833,6 +857,68 @@ impl XConversionApp {
                     self.banner = Some(format!("Falha ao remover menu: {e}"));
                 }
             },
+            Message::DismissExtrasNotice => {
+                self.dismiss_extras_notice = true;
+            }
+            Message::InstallExtraPack(pack) => {
+                if self.is_busy {
+                    return Task::none();
+                }
+                self.is_busy = true;
+                self.banner = None;
+                let paths = self.paths.clone();
+                let mut cfg = self.config.clone();
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xconversion"));
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let mgr = ExtrasManager::new(paths);
+                    let tx_dl = tx.clone();
+                    match mgr
+                        .install_pack(pack, &mut cfg, &exe, move |prog| {
+                            let _ = tx_dl.send(WorkerSignal::EngineDownload(prog));
+                        })
+                        .await
+                    {
+                        Ok(msg) => {
+                            let statuses = mgr.status_all(&cfg);
+                            let _ = tx.send(WorkerSignal::ExtrasUpdated {
+                                config: cfg,
+                                statuses,
+                                integration: OsIntegration::status(),
+                                message: msg,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(WorkerSignal::EngineError(format!(
+                                "Falha ao instalar extra: {e:#}"
+                            )));
+                        }
+                    }
+                    let _ = tx.send(WorkerSignal::BatchFinished);
+                });
+            }
+            Message::RemoveExtraPack(pack) => {
+                if self.is_busy {
+                    return Task::none();
+                }
+                let mgr = ExtrasManager::new(self.paths.clone());
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xconversion"));
+                let mut cfg = self.config.clone();
+                match mgr.remove_pack(pack, &mut cfg, &exe) {
+                    Ok(msg) => {
+                        self.config = cfg;
+                        if self.selected_preset_idx >= self.config.presets.len() {
+                            self.selected_preset_idx = self.config.presets.len().saturating_sub(1);
+                        }
+                        self.extras_statuses = mgr.status_all(&self.config);
+                        self.integration_status = OsIntegration::status();
+                        self.banner = Some(msg);
+                    }
+                    Err(e) => {
+                        self.banner = Some(format!("Falha ao remover pacote: {e:#}"));
+                    }
+                }
+            }
         }
         Task::none()
     }
@@ -925,10 +1011,27 @@ impl XConversionApp {
                 engine,
                 gpu,
                 integration,
+                extras,
             } => {
                 self.engine_status = Some(engine);
                 self.gpu_caps = gpu;
                 self.integration_status = integration;
+                self.extras_statuses = extras;
+            }
+            WorkerSignal::ExtrasUpdated {
+                config,
+                statuses,
+                integration,
+                message,
+            } => {
+                self.config = config;
+                if self.selected_preset_idx >= self.config.presets.len() {
+                    self.selected_preset_idx = self.config.presets.len().saturating_sub(1);
+                }
+                self.presets_dirty = false;
+                self.extras_statuses = statuses;
+                self.integration_status = integration;
+                self.banner = Some(message);
             }
             WorkerSignal::InfoBanner(msg) => {
                 self.banner = Some(msg);
@@ -1067,6 +1170,10 @@ impl XConversionApp {
                 .padding([6, 14])
                 .style(theme::tab_button(self.tab == DashTab::ConversionPresets))
                 .on_press(Message::SwitchTab(DashTab::ConversionPresets)),
+            button(text("Extras & Codecs").size(12))
+                .padding([6, 14])
+                .style(theme::tab_button(self.tab == DashTab::Extras))
+                .on_press(Message::SwitchTab(DashTab::Extras)),
             button(text("Converter").size(12))
                 .padding([6, 14])
                 .style(theme::tab_button(self.tab == DashTab::Converter))
@@ -1095,6 +1202,7 @@ impl XConversionApp {
 
         let page: Element<'_, Message> = match self.tab {
             DashTab::ConversionPresets => self.view_tab_presets_3col(),
+            DashTab::Extras => self.view_tab_extras(),
             DashTab::Converter => self.view_tab_convert(),
             DashTab::Application => self.view_tab_application(),
         };
@@ -1504,15 +1612,131 @@ impl XConversionApp {
         ]
         .align_y(Alignment::Center);
 
-        column![
-            row![left_col, middle_pane, right_col]
+        let mut wrapper = column![].spacing(8).height(Length::Fill);
+
+        if self.config.installed_extras.is_empty() && !self.dismiss_extras_notice {
+            let notice = container(
+                row![
+                    column![
+                        text("Quer converter arquivos de texto, documentos, PDF, JSON/YAML ou ZIP/7Z?")
+                            .size(12)
+                            .color(theme::TEXT_PRIMARY),
+                        text("Por padrao o XConversion mantem o menu limpo com Video, Audio e Imagem. Baixe codecs e pacotes extras sob demanda quando precisar.")
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text("Baixar Extras & Codecs").size(11))
+                        .padding([6, 12])
+                        .style(theme::primary_button)
+                        .on_press(Message::SwitchTab(DashTab::Extras)),
+                    button(text("Dispensar").size(11))
+                        .padding([6, 10])
+                        .style(theme::ghost_button)
+                        .on_press(Message::DismissExtrasNotice),
+                ]
                 .spacing(10)
-                .height(Length::Fill),
-            bottom_bar,
-        ]
-        .spacing(10)
-        .height(Length::Fill)
-        .into()
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::card_style);
+            wrapper = wrapper.push(notice);
+        }
+
+        wrapper
+            .push(
+                row![left_col, middle_pane, right_col]
+                    .spacing(10)
+                    .height(Length::Fill),
+            )
+            .push(bottom_bar)
+            .into()
+    }
+
+    fn view_tab_extras(&self) -> Element<'_, Message> {
+        let intro = container(
+            column![
+                text("Pacotes Extras & Codecs Sob Demanda").size(15).color(theme::TEXT_PRIMARY),
+                text("Por padrao, o XConversion trabalha apenas com Video, Audio e Imagem para manter seu menu de contexto limpo e instantaneo. Instale abaixo os pacotes adicionais que desejar: as dependencias sao baixadas automaticamente e os novos formatos aparecem no botao direito na hora.")
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(4),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        let mut list = column![intro].spacing(10);
+
+        for st in &self.extras_statuses {
+            let pill_color = if st.installed {
+                theme::ACCENT_OK
+            } else {
+                theme::TEXT_MUTED
+            };
+            let pill_label = if st.installed { "INSTALADO" } else { "OPCIONAL" };
+
+            let action_btn = if st.installed {
+                if self.is_busy {
+                    button(text("Remover").size(12))
+                        .padding([7, 16])
+                        .style(theme::danger_button)
+                } else {
+                    button(text("Remover").size(12))
+                        .padding([7, 16])
+                        .style(theme::danger_button)
+                        .on_press(Message::RemoveExtraPack(st.id))
+                }
+            } else if self.is_busy {
+                button(text("Aguarde...").size(12))
+                    .padding([7, 16])
+                    .style(theme::primary_button)
+            } else {
+                button(text("Baixar e Ativar").size(12))
+                    .padding([7, 16])
+                    .style(theme::primary_button)
+                    .on_press(Message::InstallExtraPack(st.id))
+            };
+
+            let card = container(
+                row![
+                    column![
+                        row![
+                            text(st.id.title()).size(14).color(theme::TEXT_PRIMARY),
+                            container(text(pill_label).size(10).color(pill_color))
+                                .padding([2, 8])
+                                .style(theme::pill_style(pill_color, pill_color)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(st.id.subtitle()).size(12).color(theme::TEXT_MUTED),
+                        text(format!(
+                            "Formatos: {}  •  Dependencia: {}",
+                            st.id.formats_summary(),
+                            st.id.dependency_label()
+                        ))
+                        .size(11)
+                        .color(theme::TEXT_PRIMARY),
+                        text(&st.detail).size(11).color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    action_btn,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(theme::card_style);
+
+            list = list.push(card);
+        }
+
+        scrollable(list).height(Length::Fill).into()
     }
 
     fn view_tab_convert(&self) -> Element<'_, Message> {

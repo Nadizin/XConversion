@@ -1,6 +1,6 @@
 # XConversion
 
-Conversor universal de arquivos **100% em Rust** inspirado na praticidade instantânea do **FileConverter** e na modularidade de motores sob demanda do **Filee** — feito para ser ultraleve, com **0 MB de memória em segundo plano**, tema **AMOLED preto e branco** e suporte real a GPUs modernas como a **NVIDIA RTX 5060 (Blackwell)**.
+Conversor universal de arquivos **100% em Rust** inspirado na praticidade instantânea do **FileConverter** e na modularidade de motores sob demanda do **Filee** — feito para ser ultraleve, com **0 MB de memória em segundo plano**, tema **AMOLED preto e branco** e suporte real a GPUs modernas.
 
 ## Por que o XConversion existe?
 

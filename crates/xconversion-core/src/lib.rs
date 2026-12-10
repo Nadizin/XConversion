@@ -11,7 +11,8 @@ pub mod probe;
 
 pub use config::{
     all_known_input_groups, extra_pack_presets, AppConfig, AudioCodec, EncodingSpeed, EngineKind,
-    ExtraPackId, OutputFormat, PostConversionAction, Preset, Rotation, VideoCodec,
+    ExtraPackId, OutputFormat, PostConversionAction, PreferredGpuVendor, Preset, Rotation,
+    VideoCodec,
 };
 pub use converter::{
     ConversionBackend, ConversionEvent, ConversionJob, ConversionManager, ConversionResult,
@@ -19,7 +20,7 @@ pub use converter::{
 };
 pub use engine::{DownloadProgress, EngineManager, EngineStatus};
 pub use extras::{ExtraPackStatus, ExtrasManager};
-pub use gpu::{GpuCapabilities, GpuVendor, HardwareEncoder};
+pub use gpu::{DetectedGpu, GpuCapabilities, GpuVendor, HardwareEncoder};
 pub use integration::{IntegrationStatus, OsIntegration};
 pub use paths::AppPaths;
 pub use probe::{MediaInfo, StreamInfo};

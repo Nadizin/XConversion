@@ -458,6 +458,57 @@ impl EncodingSpeed {
             EncodingSpeed::Slow => "slow",
         }
     }
+
+    pub fn amf_quality(self) -> &'static str {
+        match self {
+            EncodingSpeed::UltraFast | EncodingSpeed::Fast => "speed",
+            EncodingSpeed::Medium => "balanced",
+            EncodingSpeed::Slow => "quality",
+        }
+    }
+
+    pub fn qsv_preset(self) -> &'static str {
+        match self {
+            EncodingSpeed::UltraFast => "veryfast",
+            EncodingSpeed::Fast => "faster",
+            EncodingSpeed::Medium => "medium",
+            EncodingSpeed::Slow => "slow",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferredGpuVendor {
+    #[default]
+    Auto,
+    Nvidia,
+    Amd,
+    Intel,
+}
+
+impl PreferredGpuVendor {
+    pub const ALL: &'static [PreferredGpuVendor] = &[
+        PreferredGpuVendor::Auto,
+        PreferredGpuVendor::Nvidia,
+        PreferredGpuVendor::Amd,
+        PreferredGpuVendor::Intel,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PreferredGpuVendor::Auto => "Auto (Melhor GPU)",
+            PreferredGpuVendor::Nvidia => "NVIDIA (NVENC)",
+            PreferredGpuVendor::Amd => "AMD (AMF / VAAPI)",
+            PreferredGpuVendor::Intel => "Intel (QSV / VAAPI)",
+        }
+    }
+}
+
+impl fmt::Display for PreferredGpuVendor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 impl fmt::Display for EncodingSpeed {
@@ -692,6 +743,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub config_version: u32,
     pub prefer_gpu: bool,
+    #[serde(default)]
+    pub preferred_gpu_vendor: PreferredGpuVendor,
     pub prefer_managed_ffmpeg: bool,
     pub max_concurrent_gpu_jobs: usize,
     pub auto_close_on_success: bool,
@@ -707,6 +760,7 @@ impl Default for AppConfig {
         Self {
             config_version: 2,
             prefer_gpu: true,
+            preferred_gpu_vendor: PreferredGpuVendor::Auto,
             prefer_managed_ffmpeg: true,
             max_concurrent_gpu_jobs: 2,
             auto_close_on_success: true,

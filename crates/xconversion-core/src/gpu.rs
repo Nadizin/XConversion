@@ -3,11 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tokio::process::Command;
 
-use crate::config::VideoCodec;
+use crate::config::{PreferredGpuVendor, VideoCodec};
 use crate::paths::AppPaths;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const CURRENT_GPU_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,6 +17,7 @@ pub enum GpuVendor {
     Nvidia,
     Amd,
     Intel,
+    MediaFoundation,
     CpuOnly,
 }
 
@@ -24,9 +27,17 @@ impl GpuVendor {
             GpuVendor::Nvidia => "NVIDIA NVENC",
             GpuVendor::Amd => "AMD AMF / VAAPI",
             GpuVendor::Intel => "Intel QSV / VAAPI",
+            GpuVendor::MediaFoundation => "Windows MediaFoundation (GPU)",
             GpuVendor::CpuOnly => "CPU",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedGpu {
+    pub name: String,
+    pub driver_version: Option<String>,
+    pub vendor: GpuVendor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,26 +46,69 @@ pub struct HardwareEncoder {
     pub ffmpeg_name: String,
     pub vendor: GpuVendor,
     pub badge: String,
+    #[serde(default)]
+    pub device_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuCapabilities {
+    #[serde(default)]
+    pub cache_version: u32,
     pub ffmpeg_signature: String,
     pub gpu_name: Option<String>,
     pub driver_version: Option<String>,
     pub primary_vendor: GpuVendor,
+    #[serde(default)]
+    pub detected_gpus: Vec<DetectedGpu>,
     pub encoders: Vec<HardwareEncoder>,
 }
 
 impl GpuCapabilities {
-    pub fn best_encoder_for(&self, codec: VideoCodec) -> Option<&HardwareEncoder> {
-        self.encoders.iter().find(|e| e.codec == codec)
+    pub fn best_encoder_for(
+        &self,
+        codec: VideoCodec,
+        preferred: PreferredGpuVendor,
+    ) -> Option<&HardwareEncoder> {
+        let target_vendor = match preferred {
+            PreferredGpuVendor::Auto => None,
+            PreferredGpuVendor::Nvidia => Some(GpuVendor::Nvidia),
+            PreferredGpuVendor::Amd => Some(GpuVendor::Amd),
+            PreferredGpuVendor::Intel => Some(GpuVendor::Intel),
+        };
+
+        if let Some(vendor) = target_vendor {
+            if let Some(enc) = self
+                .encoders
+                .iter()
+                .find(|e| e.codec == codec && e.vendor == vendor)
+            {
+                return Some(enc);
+            }
+        }
+
+        for priority in [
+            GpuVendor::Nvidia,
+            GpuVendor::Amd,
+            GpuVendor::Intel,
+            GpuVendor::MediaFoundation,
+        ] {
+            if let Some(enc) = self
+                .encoders
+                .iter()
+                .find(|e| e.codec == codec && e.vendor == priority)
+            {
+                return Some(enc);
+            }
+        }
+        None
     }
 
     pub fn load_cached(paths: &AppPaths, ffmpeg_signature: &str) -> Option<Self> {
         let raw = std::fs::read_to_string(paths.gpu_cache_file()).ok()?;
         let cached: Self = serde_json::from_str(&raw).ok()?;
-        if cached.ffmpeg_signature == ffmpeg_signature {
+        if cached.cache_version >= CURRENT_GPU_CACHE_VERSION
+            && cached.ffmpeg_signature == ffmpeg_signature
+        {
             Some(cached)
         } else {
             None
@@ -68,51 +122,198 @@ impl GpuCapabilities {
         Ok(())
     }
 
-    /// Runs a real 2-frame hardware test encode for each candidate encoder so we know
-    /// for a fact which codecs work on the current GPU + driver + FFmpeg build.
+    /// Probes ALL available hardware encoders across NVIDIA, AMD, Intel, Linux VAAPI, and Windows MediaFoundation
+    /// using a real 2-frame hardware test encode so multi-GPU PCs and all major vendors work reliably.
     pub async fn probe(ffmpeg_path: &Path, ffmpeg_signature: &str) -> Self {
-        let (gpu_name, driver_version) = detect_nvidia_smi().await;
-
-        let candidates: Vec<(VideoCodec, &str, GpuVendor, &str, bool)> = vec![
-            // NVIDIA NVENC (Windows & Linux)
-            (VideoCodec::H264, "h264_nvenc", GpuVendor::Nvidia, "NVENC", false),
-            (VideoCodec::Hevc, "hevc_nvenc", GpuVendor::Nvidia, "NVENC", false),
-            (VideoCodec::Av1, "av1_nvenc", GpuVendor::Nvidia, "NVENC AV1", false),
-            // AMD AMF (Windows)
-            (VideoCodec::H264, "h264_amf", GpuVendor::Amd, "AMD AMF", false),
-            (VideoCodec::Hevc, "hevc_amf", GpuVendor::Amd, "AMD AMF", false),
-            (VideoCodec::Av1, "av1_amf", GpuVendor::Amd, "AMD AMF", false),
-            // Intel QuickSync (Windows & Linux)
-            (VideoCodec::H264, "h264_qsv", GpuVendor::Intel, "Intel QSV", false),
-            (VideoCodec::Hevc, "hevc_qsv", GpuVendor::Intel, "Intel QSV", false),
-            (VideoCodec::Av1, "av1_qsv", GpuVendor::Intel, "Intel QSV", false),
-            // Linux VAAPI (AMD / Intel on Linux)
-            #[cfg(target_os = "linux")]
-            (VideoCodec::H264, "h264_vaapi", GpuVendor::Amd, "VAAPI", true),
-            #[cfg(target_os = "linux")]
-            (VideoCodec::Hevc, "hevc_vaapi", GpuVendor::Amd, "VAAPI", true),
-            #[cfg(target_os = "linux")]
-            (VideoCodec::Av1, "av1_vaapi", GpuVendor::Amd, "VAAPI", true),
-        ];
-
-        // Quick pre-filter by querying `ffmpeg -hide_banner -encoders`
+        let detected_gpus = detect_system_gpus().await;
         let available_list = list_ffmpeg_encoders(ffmpeg_path).await.unwrap_or_default();
 
-        let mut working = Vec::new();
-        for (codec, name, vendor, badge, is_vaapi) in candidates {
-            if !available_list.contains(name) {
-                continue;
-            }
-            // Skip lower-priority vendors if we already have a working encoder for this codec
-            if working.iter().any(|e: &HardwareEncoder| e.codec == codec) {
-                continue;
-            }
-            if test_encoder_2frames(ffmpeg_path, name, is_vaapi).await {
-                working.push(HardwareEncoder {
-                    codec,
-                    ffmpeg_name: name.to_string(),
+        struct ProbeSpec<'a> {
+            codec: VideoCodec,
+            name: &'a str,
+            vendor: GpuVendor,
+            badge: &'a str,
+            pix_fmt: &'a str,
+            vaapi_device: Option<String>,
+        }
+
+        let mut candidates: Vec<ProbeSpec<'_>> = vec![
+            // 1. NVIDIA NVENC (Windows & Linux)
+            ProbeSpec {
+                codec: VideoCodec::H264,
+                name: "h264_nvenc",
+                vendor: GpuVendor::Nvidia,
+                badge: "NVENC",
+                pix_fmt: "yuv420p",
+                vaapi_device: None,
+            },
+            ProbeSpec {
+                codec: VideoCodec::Hevc,
+                name: "hevc_nvenc",
+                vendor: GpuVendor::Nvidia,
+                badge: "NVENC",
+                pix_fmt: "yuv420p",
+                vaapi_device: None,
+            },
+            ProbeSpec {
+                codec: VideoCodec::Av1,
+                name: "av1_nvenc",
+                vendor: GpuVendor::Nvidia,
+                badge: "NVENC AV1",
+                pix_fmt: "yuv420p",
+                vaapi_device: None,
+            },
+            // 2. AMD AMF (Windows — RX 500/5000/6000/7000/9000 & Ryzen iGPU; requires nv12)
+            ProbeSpec {
+                codec: VideoCodec::H264,
+                name: "h264_amf",
+                vendor: GpuVendor::Amd,
+                badge: "AMD AMF",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            },
+            ProbeSpec {
+                codec: VideoCodec::Hevc,
+                name: "hevc_amf",
+                vendor: GpuVendor::Amd,
+                badge: "AMD AMF",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            },
+            ProbeSpec {
+                codec: VideoCodec::Av1,
+                name: "av1_amf",
+                vendor: GpuVendor::Amd,
+                badge: "AMD AMF AV1",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            },
+            // 3. Intel QuickSync (Windows & Linux — Arc / Iris Xe / Core Ultra / UHD; requires nv12)
+            ProbeSpec {
+                codec: VideoCodec::H264,
+                name: "h264_qsv",
+                vendor: GpuVendor::Intel,
+                badge: "Intel QSV",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            },
+            ProbeSpec {
+                codec: VideoCodec::Hevc,
+                name: "hevc_qsv",
+                vendor: GpuVendor::Intel,
+                badge: "Intel QSV",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            },
+            ProbeSpec {
+                codec: VideoCodec::Av1,
+                name: "av1_qsv",
+                vendor: GpuVendor::Intel,
+                badge: "Intel QSV AV1",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            },
+            ProbeSpec {
+                codec: VideoCodec::Vp9,
+                name: "vp9_qsv",
+                vendor: GpuVendor::Intel,
+                badge: "Intel QSV VP9",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            },
+        ];
+
+        // 4. Linux VAAPI across all /dev/dri/renderD* nodes (AMD & Intel)
+        #[cfg(target_os = "linux")]
+        {
+            let nodes = discover_linux_vaapi_nodes();
+            for (node_path, vendor) in nodes {
+                let badge_base = match vendor {
+                    GpuVendor::Intel => "Intel VAAPI",
+                    _ => "AMD VAAPI",
+                };
+                candidates.push(ProbeSpec {
+                    codec: VideoCodec::H264,
+                    name: "h264_vaapi",
                     vendor,
-                    badge: badge.to_string(),
+                    badge: badge_base,
+                    pix_fmt: "nv12",
+                    vaapi_device: Some(node_path.clone()),
+                });
+                candidates.push(ProbeSpec {
+                    codec: VideoCodec::Hevc,
+                    name: "hevc_vaapi",
+                    vendor,
+                    badge: badge_base,
+                    pix_fmt: "nv12",
+                    vaapi_device: Some(node_path.clone()),
+                });
+                candidates.push(ProbeSpec {
+                    codec: VideoCodec::Av1,
+                    name: "av1_vaapi",
+                    vendor,
+                    badge: badge_base,
+                    pix_fmt: "nv12",
+                    vaapi_device: Some(node_path.clone()),
+                });
+                candidates.push(ProbeSpec {
+                    codec: VideoCodec::Vp9,
+                    name: "vp9_vaapi",
+                    vendor,
+                    badge: badge_base,
+                    pix_fmt: "nv12",
+                    vaapi_device: Some(node_path),
+                });
+            }
+        }
+
+        // 5. Windows MediaFoundation universal hardware fallback (DXVA/WDDM across AMD, Intel, Qualcomm, etc.)
+        #[cfg(windows)]
+        {
+            candidates.push(ProbeSpec {
+                codec: VideoCodec::H264,
+                name: "h264_mf",
+                vendor: GpuVendor::MediaFoundation,
+                badge: "Win MF GPU",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            });
+            candidates.push(ProbeSpec {
+                codec: VideoCodec::Hevc,
+                name: "hevc_mf",
+                vendor: GpuVendor::MediaFoundation,
+                badge: "Win MF GPU",
+                pix_fmt: "nv12",
+                vaapi_device: None,
+            });
+        }
+
+        let mut working: Vec<HardwareEncoder> = Vec::new();
+        for spec in candidates {
+            if !available_list.contains(spec.name) {
+                continue;
+            }
+            // Keep at most one verified encoder per (codec, vendor) pair (e.g. QSV beats VAAPI for Intel if both work)
+            if working
+                .iter()
+                .any(|e| e.codec == spec.codec && e.vendor == spec.vendor)
+            {
+                continue;
+            }
+            if test_encoder_2frames(
+                ffmpeg_path,
+                spec.name,
+                spec.pix_fmt,
+                spec.vaapi_device.as_deref(),
+            )
+            .await
+            {
+                working.push(HardwareEncoder {
+                    codec: spec.codec,
+                    ffmpeg_name: spec.name.to_string(),
+                    vendor: spec.vendor,
+                    badge: spec.badge.to_string(),
+                    device_path: spec.vaapi_device,
                 });
             }
         }
@@ -120,13 +321,21 @@ impl GpuCapabilities {
         let primary_vendor = working
             .first()
             .map(|e| e.vendor)
+            .or_else(|| detected_gpus.first().map(|g| g.vendor))
             .unwrap_or(GpuVendor::CpuOnly);
 
+        let primary_gpu = detected_gpus
+            .iter()
+            .find(|g| g.vendor == primary_vendor)
+            .or_else(|| detected_gpus.first());
+
         Self {
+            cache_version: CURRENT_GPU_CACHE_VERSION,
             ffmpeg_signature: ffmpeg_signature.to_string(),
-            gpu_name,
-            driver_version,
+            gpu_name: primary_gpu.map(|g| g.name.clone()),
+            driver_version: primary_gpu.and_then(|g| g.driver_version.clone()),
             primary_vendor,
+            detected_gpus,
             encoders: working,
         }
     }
@@ -141,13 +350,18 @@ async fn list_ffmpeg_encoders(ffmpeg_path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-async fn test_encoder_2frames(ffmpeg_path: &Path, encoder: &str, is_vaapi: bool) -> bool {
+async fn test_encoder_2frames(
+    ffmpeg_path: &Path,
+    encoder: &str,
+    pix_fmt: &str,
+    vaapi_device: Option<&str>,
+) -> bool {
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(["-hide_banner", "-loglevel", "error"]);
-    if is_vaapi {
+    if let Some(dev) = vaapi_device {
         cmd.args([
             "-vaapi_device",
-            "/dev/dri/renderD128",
+            dev,
             "-f",
             "lavfi",
             "-i",
@@ -169,7 +383,7 @@ async fn test_encoder_2frames(ffmpeg_path: &Path, encoder: &str, is_vaapi: bool)
             "-i",
             "color=c=black:s=256x256:d=0.08",
             "-pix_fmt",
-            "yuv420p",
+            pix_fmt,
             "-frames:v",
             "2",
             "-c:v",
@@ -186,6 +400,169 @@ async fn test_encoder_2frames(ffmpeg_path: &Path, encoder: &str, is_vaapi: bool)
         Ok(Ok(out)) => out.status.success(),
         _ => false,
     }
+}
+
+fn infer_vendor_from_name(name: &str) -> Option<GpuVendor> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("microsoft basic")
+        || lower.contains("parsec")
+        || lower.contains("virtual")
+        || lower.contains("remote display")
+    {
+        return None;
+    }
+    if lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+        || lower.contains("quadro")
+    {
+        Some(GpuVendor::Nvidia)
+    } else if lower.contains("amd") || lower.contains("radeon") {
+        Some(GpuVendor::Amd)
+    } else if lower.contains("intel")
+        || lower.contains("arc")
+        || lower.contains("iris")
+        || lower.contains("uhd graphics")
+        || lower.contains("hd graphics")
+    {
+        Some(GpuVendor::Intel)
+    } else {
+        Some(GpuVendor::MediaFoundation)
+    }
+}
+
+async fn detect_system_gpus() -> Vec<DetectedGpu> {
+    let mut gpus: Vec<DetectedGpu> = Vec::new();
+
+    if let (Some(nv_name), nv_drv) = detect_nvidia_smi().await {
+        gpus.push(DetectedGpu {
+            name: nv_name,
+            driver_version: nv_drv,
+            vendor: GpuVendor::Nvidia,
+        });
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(out) = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name)|$($_.DriverVersion)\" }",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .await
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let (name, drv) = match line.split_once('|') {
+                        Some((n, d)) => (
+                            n.trim().to_string(),
+                            Some(d.trim().to_string()).filter(|s| !s.is_empty()),
+                        ),
+                        None => (line.to_string(), None),
+                    };
+                    let Some(vendor) = infer_vendor_from_name(&name) else {
+                        continue;
+                    };
+                    if gpus
+                        .iter()
+                        .any(|g| g.name.eq_ignore_ascii_case(&name) || (vendor == GpuVendor::Nvidia && g.vendor == GpuVendor::Nvidia))
+                    {
+                        continue;
+                    }
+                    gpus.push(DetectedGpu {
+                        name,
+                        driver_version: drv,
+                        vendor,
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("lspci").args(["-mm"]).output().await {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let lower = line.to_ascii_lowercase();
+                    if !lower.contains("vga") && !lower.contains("3d") && !lower.contains("display") {
+                        continue;
+                    }
+                    let quoted: Vec<&str> = line.split('"').collect();
+                    // lspci -mm fields: slot "class" "vendor" "device" ...
+                    if quoted.len() >= 6 {
+                        let vendor_str = quoted[3];
+                        let dev_str = quoted[5];
+                        let full = format!("{vendor_str} {dev_str}");
+                        let Some(vendor) = infer_vendor_from_name(&full) else {
+                            continue;
+                        };
+                        if gpus
+                            .iter()
+                            .any(|g| g.name.eq_ignore_ascii_case(&full) || (vendor == GpuVendor::Nvidia && g.vendor == GpuVendor::Nvidia))
+                        {
+                            continue;
+                        }
+                        gpus.push(DetectedGpu {
+                            name: full,
+                            driver_version: None,
+                            vendor,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    gpus
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux_vaapi_nodes() -> Vec<(String, GpuVendor)> {
+    let mut nodes = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("renderD"))
+            .collect();
+        names.sort();
+
+        for name in names {
+            let vendor_path = format!("/sys/class/drm/{name}/device/vendor");
+            let vendor_hex = std::fs::read_to_string(&vendor_path)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let vendor = match vendor_hex.as_str() {
+                "0x1002" => GpuVendor::Amd,
+                "0x8086" => GpuVendor::Intel,
+                _ => continue,
+            };
+            let dev_path = format!("/dev/dri/{name}");
+            if Path::new(&dev_path).exists() {
+                nodes.push((dev_path, vendor));
+            }
+        }
+    }
+
+    if nodes.is_empty() && Path::new("/dev/dri/renderD128").exists() {
+        nodes.push(("/dev/dri/renderD128".into(), GpuVendor::Amd));
+    }
+    nodes
 }
 
 async fn detect_nvidia_smi() -> (Option<String>, Option<String>) {

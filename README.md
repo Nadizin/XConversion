@@ -5,9 +5,14 @@ Conversor universal de arquivos **100% em Rust** inspirado na praticidade instan
 ## Por que o XConversion existe?
 
 1. **Zero processo em segundo plano:** diferente de apps residentes com bandeja/atalho global, nada fica aberto consumindo RAM. A extensão de menu de contexto só carrega sob demanda quando você clica com o botão direito e dispara o `xconversion`, que converte e fecha.
-2. **Sem travamento em GPUs novas (RTX 5060 / NVENC 9ª gen):**
+2. **Aceleração Universal Multi-GPU (NVIDIA, AMD, Intel & Windows MF):**
    - Baixa automaticamente sob demanda um **FFmpeg moderno (9.1+ no Windows / master GPL no Linux)** em vez de depender de binários antigos de 2023.
-   - Faz um **probe real de 2 frames** em cada encoder (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`, `amf`, `qsv`, `vaapi`) para garantir que o codec realmente funciona no driver instalado.
+   - **Detecção automática multi-GPU + probe real de 2 frames:**
+     - **NVIDIA (Windows & Linux):** `h264_nvenc`, `hevc_nvenc`, `av1_nvenc` (RTX 20/30/40/50 Blackwell, GTX 16+)
+     - **AMD Radeon (Windows & Linux):** `h264_amf`, `hevc_amf`, `av1_amf` (RX 500/5000/6000/7000/9000 & Ryzen iGPU) + `VAAPI` no Linux (`/dev/dri/renderD*`)
+     - **Intel (Windows & Linux):** `h264_qsv`, `hevc_qsv`, `av1_qsv`, `vp9_qsv` (Intel Arc A/B, Core Ultra, Iris Xe, UHD) + `VAAPI` no Linux
+     - **Windows MediaFoundation (Universal):** `h264_mf`, `hevc_mf` como aceleração de fallback em hardware para qualquer GPU WDDM compatível
+   - **Seletor de GPU Preferida:** na aba **Application**, você pode deixar em `Auto (Melhor GPU)` ou fixar `NVIDIA`, `AMD` ou `Intel` em sistemas híbridos/multi-GPU.
    - Usa **`-progress pipe:1`** com drenagem assíncrona separada de `stdout` e `stderr`, eliminando deadlocks de buffer que congelavam a barra de progresso no meio.
    - **Compatibilidade máxima H.264:** `To Mp4` e `To Mkv` garantem saída em **H.264 8-bit (`yuv420p`, profile `high`) + AAC + `+faststart`**, transcodificando automaticamente vídeos vindos em **H.265/HEVC**, **AV1**, **VP9** ou **10-bit** para máxima compatibilidade com qualquer app/player/editor.
    - **Submenu & Presets completos estilo File Converter (Vídeo + Áudio + Imagem):**

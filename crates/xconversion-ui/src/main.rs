@@ -20,7 +20,8 @@ use xconversion_core::{
     all_known_input_groups, AppConfig, AppPaths, ConversionBackend, ConversionEvent,
     ConversionJob, ConversionManager, DownloadProgress, EncodingSpeed, EngineKind, EngineManager,
     EngineStatus, ExtraPackId, ExtraPackStatus, ExtrasManager, GpuCapabilities, IntegrationStatus,
-    OsIntegration, OutputFormat, PostConversionAction, Preset, ProgressMetrics, Rotation,
+    OsIntegration, OutputFormat, PostConversionAction, PreferredGpuVendor, Preset, ProgressMetrics,
+    Rotation,
 };
 
 #[derive(Parser, Debug, Clone)]
@@ -146,6 +147,7 @@ enum Message {
     SavePresets,
     // Application tab
     TogglePreferGpu(bool),
+    ChangePreferredGpu(PreferredGpuVendor),
     ToggleAutoClose(bool),
     ToggleOverwrite(bool),
     DownloadOrUpdateEngine,
@@ -763,6 +765,10 @@ impl XConversionApp {
             // === Application Tab ===
             Message::TogglePreferGpu(val) => {
                 self.config.prefer_gpu = val;
+                let _ = self.config.save(&self.paths);
+            }
+            Message::ChangePreferredGpu(vendor) => {
+                self.config.preferred_gpu_vendor = vendor;
                 let _ = self.config.save(&self.paths);
             }
             Message::ToggleAutoClose(val) => {
@@ -1868,15 +1874,28 @@ impl XConversionApp {
 
         let gpu_text = match &self.gpu_caps {
             Some(g) => {
+                let gpus_list = if g.detected_gpus.is_empty() {
+                    g.gpu_name
+                        .clone()
+                        .unwrap_or_else(|| "Deteccao generica".into())
+                } else {
+                    g.detected_gpus
+                        .iter()
+                        .map(|d| match &d.driver_version {
+                            Some(drv) => format!("{} (Driver {})", d.name, drv),
+                            None => d.name.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("  |  ")
+                };
                 let encs: Vec<String> = g
                     .encoders
                     .iter()
-                    .map(|e| format!("{} ({})", e.ffmpeg_name, e.badge))
+                    .map(|e| format!("{} [{}]", e.ffmpeg_name, e.badge))
                     .collect();
                 format!(
-                    "GPU: {} (Driver {})\nEncoders verificados: {}",
-                    g.gpu_name.as_deref().unwrap_or("Deteccao generica"),
-                    g.driver_version.as_deref().unwrap_or("-"),
+                    "GPUs detectadas: {}\nEncoders HW verificados: {}",
+                    gpus_list,
                     if encs.is_empty() {
                         "Apenas CPU".into()
                     } else {
@@ -1962,9 +1981,22 @@ impl XConversionApp {
                 text("Aceleracao de Hardware & Geral").size(15),
                 text(gpu_text).size(12).color(theme::TEXT_MUTED),
                 toggler(self.config.prefer_gpu)
-                    .label("Usar aceleracao por GPU (NVENC / VAAPI / QSV / AMF) com fallback automatico para CPU")
+                    .label("Usar aceleracao por GPU (NVIDIA NVENC / AMD AMF / Intel QSV / VAAPI / Win MF) com fallback automatico para CPU")
                     .text_size(12)
                     .on_toggle(Message::TogglePreferGpu),
+                row![
+                    text("GPU Preferida:").size(12).color(theme::TEXT_MUTED),
+                    pick_list(
+                        PreferredGpuVendor::ALL,
+                        Some(self.config.preferred_gpu_vendor),
+                        Message::ChangePreferredGpu
+                    )
+                    .text_size(12)
+                    .padding([5, 10])
+                    .style(theme::amoled_pick_list),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
                 toggler(self.config.auto_close_on_success)
                     .label("Fechar janela popup automaticamente ao concluir conversoes")
                     .text_size(12)

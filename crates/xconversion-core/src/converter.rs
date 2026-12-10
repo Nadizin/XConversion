@@ -9,8 +9,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::config::{
-    AppConfig, AudioCodec, EngineKind, OutputFormat, PostConversionAction, Preset, Rotation,
-    VideoCodec,
+    AppConfig, AudioCodec, EngineKind, OutputFormat, PostConversionAction, PreferredGpuVendor,
+    Preset, Rotation, VideoCodec,
 };
 use crate::extra_converters::{
     convert_archive_native, convert_data_native, convert_image_to_pdf_native,
@@ -127,10 +127,12 @@ impl ConversionManager {
     ) -> Self {
         let concurrency = config.max_concurrent_gpu_jobs.clamp(1, 8);
         let default_gpu = gpu.unwrap_or(GpuCapabilities {
+            cache_version: 2,
             ffmpeg_signature: String::new(),
             gpu_name: None,
             driver_version: None,
             primary_vendor: GpuVendor::CpuOnly,
+            detected_gpus: Vec::new(),
             encoders: Vec::new(),
         });
         Self {
@@ -389,6 +391,7 @@ async fn execute_single_job(
         &media,
         gpu,
         config.prefer_gpu,
+        config.preferred_gpu_vendor,
         false,
     );
 
@@ -442,8 +445,16 @@ async fn execute_single_job(
                     reason: gpu_err.clone(),
                 });
 
-                let (cpu_backend_raw, cpu_args) =
-                    build_ffmpeg_args(&job.input, &output, &job.preset, &media, gpu, false, true);
+                let (cpu_backend_raw, cpu_args) = build_ffmpeg_args(
+                    &job.input,
+                    &output,
+                    &job.preset,
+                    &media,
+                    gpu,
+                    false,
+                    PreferredGpuVendor::Auto,
+                    true,
+                );
 
                 let fallback_backend = match cpu_backend_raw {
                     ConversionBackend::Cpu { encoder } => ConversionBackend::CpuFallback {
@@ -779,6 +790,7 @@ pub fn build_ffmpeg_args(
     media: &MediaInfo,
     gpu: &GpuCapabilities,
     prefer_gpu: bool,
+    preferred_gpu: PreferredGpuVendor,
     force_cpu: bool,
 ) -> (ConversionBackend, Vec<String>) {
     let mut args: Vec<String> = vec![
@@ -855,7 +867,7 @@ pub fn build_ffmpeg_args(
 
     // Choose hardware encoder if available and enabled
     let hw_enc = if prefer_gpu && !force_cpu && preset.video_codec != VideoCodec::None {
-        gpu.best_encoder_for(preset.video_codec)
+        gpu.best_encoder_for(preset.video_codec, preferred_gpu)
     } else {
         None
     };
@@ -865,7 +877,10 @@ pub fn build_ffmpeg_args(
         .unwrap_or(false);
 
     if is_vaapi {
-        args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+        let dev = hw_enc
+            .and_then(|e| e.device_path.as_deref())
+            .unwrap_or("/dev/dri/renderD128");
+        args.extend(["-vaapi_device".into(), dev.into()]);
     }
 
     args.push("-i".into());
@@ -959,10 +974,15 @@ pub fn build_ffmpeg_args(
                     GpuVendor::Amd => {
                         if is_vaapi {
                             args.extend(["-qp".into(), cq.to_string()]);
+                            if codec == VideoCodec::H264 {
+                                args.extend(["-profile:v".into(), "high".into()]);
+                            }
                         } else {
                             args.extend([
+                                "-usage".into(),
+                                "transcoding".into(),
                                 "-quality".into(),
-                                "balanced".into(),
+                                preset.encoding_speed.amf_quality().into(),
                                 "-rc".into(),
                                 "cqp".into(),
                                 "-qp_i".into(),
@@ -970,16 +990,55 @@ pub fn build_ffmpeg_args(
                                 "-qp_p".into(),
                                 cq.to_string(),
                                 "-pix_fmt".into(),
-                                "yuv420p".into(),
+                                "nv12".into(),
                             ]);
+                            if codec == VideoCodec::H264 {
+                                args.extend([
+                                    "-qp_b".into(),
+                                    cq.saturating_add(2).min(51).to_string(),
+                                    "-profile:v".into(),
+                                    "high".into(),
+                                ]);
+                            }
                         }
                     }
                     GpuVendor::Intel => {
+                        if is_vaapi {
+                            args.extend(["-qp".into(), cq.to_string()]);
+                            if codec == VideoCodec::H264 {
+                                args.extend(["-profile:v".into(), "high".into()]);
+                            }
+                        } else if codec == VideoCodec::Vp9 {
+                            args.extend([
+                                "-preset".into(),
+                                preset.encoding_speed.qsv_preset().into(),
+                                "-global_quality".into(),
+                                cq.saturating_add(4).min(51).to_string(),
+                                "-pix_fmt".into(),
+                                "nv12".into(),
+                            ]);
+                        } else {
+                            args.extend([
+                                "-preset".into(),
+                                preset.encoding_speed.qsv_preset().into(),
+                                "-global_quality".into(),
+                                cq.to_string(),
+                                "-pix_fmt".into(),
+                                "nv12".into(),
+                            ]);
+                            if codec == VideoCodec::H264 {
+                                args.extend(["-profile:v".into(), "high".into()]);
+                            }
+                        }
+                    }
+                    GpuVendor::MediaFoundation => {
                         args.extend([
-                            "-global_quality".into(),
-                            cq.to_string(),
+                            "-rate_control".into(),
+                            "quality".into(),
+                            "-quality".into(),
+                            preset.quality_percent.clamp(10, 100).to_string(),
                             "-pix_fmt".into(),
-                            "yuv420p".into(),
+                            "nv12".into(),
                         ]);
                     }
                     GpuVendor::CpuOnly => {}
@@ -1286,15 +1345,18 @@ mod tests {
         assert_eq!(preset.nvenc_cq(), 38);
 
         let gpu = GpuCapabilities {
+            cache_version: 2,
             ffmpeg_signature: "test".into(),
             gpu_name: Some("RTX 5060".into()),
             driver_version: Some("616.92".into()),
             primary_vendor: GpuVendor::Nvidia,
+            detected_gpus: Vec::new(),
             encoders: vec![HardwareEncoder {
                 codec: VideoCodec::H264,
                 ffmpeg_name: "h264_nvenc".into(),
                 vendor: GpuVendor::Nvidia,
                 badge: "NVENC".into(),
+                device_path: None,
             }],
         };
 
@@ -1305,6 +1367,7 @@ mod tests {
             &MediaInfo::default(),
             &gpu,
             true,
+            PreferredGpuVendor::Auto,
             false,
         );
 
@@ -1324,10 +1387,12 @@ mod tests {
             .find(|p| p.id == "rotate-right-mp4")
             .unwrap();
         let gpu = GpuCapabilities {
+            cache_version: 2,
             ffmpeg_signature: "test".into(),
             gpu_name: None,
             driver_version: None,
             primary_vendor: GpuVendor::CpuOnly,
+            detected_gpus: Vec::new(),
             encoders: vec![],
         };
 
@@ -1338,6 +1403,7 @@ mod tests {
             &MediaInfo::default(),
             &gpu,
             false,
+            PreferredGpuVendor::Auto,
             true,
         );
         assert!(s_args.iter().any(|a| a.contains("min(720,ih)")));
@@ -1349,9 +1415,157 @@ mod tests {
             &MediaInfo::default(),
             &gpu,
             false,
+            PreferredGpuVendor::Auto,
             true,
         );
         assert!(r_args.iter().any(|a| a.contains("transpose=1")));
+    }
+
+    #[test]
+    fn multi_gpu_selection_and_vendor_flags_for_amd_intel_vaapi_and_mf() {
+        let h264_preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "to-mp4")
+            .unwrap();
+
+        let multi_gpu = GpuCapabilities {
+            cache_version: 2,
+            ffmpeg_signature: "test".into(),
+            gpu_name: Some("Multi-GPU".into()),
+            driver_version: None,
+            primary_vendor: GpuVendor::Nvidia,
+            detected_gpus: Vec::new(),
+            encoders: vec![
+                HardwareEncoder {
+                    codec: VideoCodec::H264,
+                    ffmpeg_name: "h264_nvenc".into(),
+                    vendor: GpuVendor::Nvidia,
+                    badge: "NVENC".into(),
+                    device_path: None,
+                },
+                HardwareEncoder {
+                    codec: VideoCodec::H264,
+                    ffmpeg_name: "h264_amf".into(),
+                    vendor: GpuVendor::Amd,
+                    badge: "AMD AMF".into(),
+                    device_path: None,
+                },
+                HardwareEncoder {
+                    codec: VideoCodec::H264,
+                    ffmpeg_name: "h264_qsv".into(),
+                    vendor: GpuVendor::Intel,
+                    badge: "Intel QSV".into(),
+                    device_path: None,
+                },
+            ],
+        };
+
+        // Auto prioritizes NVIDIA
+        let (b_auto, _) = build_ffmpeg_args(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            &h264_preset,
+            &MediaInfo::default(),
+            &multi_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(matches!(b_auto, ConversionBackend::Gpu { ref encoder, .. } if encoder == "h264_nvenc"));
+
+        // Selecting AMD picks h264_amf with tuned AMF flags
+        let (b_amd, amd_args) = build_ffmpeg_args(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            &h264_preset,
+            &MediaInfo::default(),
+            &multi_gpu,
+            true,
+            PreferredGpuVendor::Amd,
+            false,
+        );
+        assert!(matches!(b_amd, ConversionBackend::Gpu { ref encoder, .. } if encoder == "h264_amf"));
+        assert!(amd_args.contains(&"-usage".to_string()));
+        assert!(amd_args.contains(&"transcoding".to_string()));
+        assert!(amd_args.contains(&"-qp_b".to_string()));
+        assert!(amd_args.contains(&"nv12".to_string()));
+        assert!(amd_args.contains(&"high".to_string()));
+
+        // Selecting Intel picks h264_qsv with tuned QSV flags
+        let (b_intel, intel_args) = build_ffmpeg_args(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            &h264_preset,
+            &MediaInfo::default(),
+            &multi_gpu,
+            true,
+            PreferredGpuVendor::Intel,
+            false,
+        );
+        assert!(matches!(b_intel, ConversionBackend::Gpu { ref encoder, .. } if encoder == "h264_qsv"));
+        assert!(intel_args.contains(&"-global_quality".to_string()));
+        assert!(intel_args.contains(&"medium".to_string()));
+        assert!(intel_args.contains(&"nv12".to_string()));
+        assert!(intel_args.contains(&"high".to_string()));
+
+        // Linux VAAPI with custom render node
+        let vaapi_gpu = GpuCapabilities {
+            cache_version: 2,
+            ffmpeg_signature: "test".into(),
+            gpu_name: Some("AMD Radeon RX".into()),
+            driver_version: None,
+            primary_vendor: GpuVendor::Amd,
+            detected_gpus: Vec::new(),
+            encoders: vec![HardwareEncoder {
+                codec: VideoCodec::H264,
+                ffmpeg_name: "h264_vaapi".into(),
+                vendor: GpuVendor::Amd,
+                badge: "AMD VAAPI".into(),
+                device_path: Some("/dev/dri/renderD129".into()),
+            }],
+        };
+        let (_, vaapi_args) = build_ffmpeg_args(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            &h264_preset,
+            &MediaInfo::default(),
+            &vaapi_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(vaapi_args.contains(&"/dev/dri/renderD129".to_string()));
+        assert!(vaapi_args.iter().any(|a| a.contains("format=nv12,hwupload")));
+
+        // Windows MediaFoundation fallback
+        let mf_gpu = GpuCapabilities {
+            cache_version: 2,
+            ffmpeg_signature: "test".into(),
+            gpu_name: Some("Generic WDDM GPU".into()),
+            driver_version: None,
+            primary_vendor: GpuVendor::MediaFoundation,
+            detected_gpus: Vec::new(),
+            encoders: vec![HardwareEncoder {
+                codec: VideoCodec::H264,
+                ffmpeg_name: "h264_mf".into(),
+                vendor: GpuVendor::MediaFoundation,
+                badge: "Win MF GPU".into(),
+                device_path: None,
+            }],
+        };
+        let (_, mf_args) = build_ffmpeg_args(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            &h264_preset,
+            &MediaInfo::default(),
+            &mf_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(mf_args.contains(&"-rate_control".to_string()));
+        assert!(mf_args.contains(&"quality".to_string()));
+        assert!(mf_args.contains(&"nv12".to_string()));
     }
 
     #[test]

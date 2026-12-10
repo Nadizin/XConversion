@@ -148,16 +148,31 @@ async fn main() -> Result<()> {
                 };
                 println!(
                     "GPU    : {} (Driver: {})",
-                    caps.gpu_name.as_deref().unwrap_or("Nao detectada via nvidia-smi"),
+                    caps.gpu_name.as_deref().unwrap_or("Deteccao generica / Sem GPU dedicada"),
                     caps.driver_version.as_deref().unwrap_or("-")
                 );
-                println!("Vendor : {}", caps.primary_vendor.label());
+                println!("Vendor : {} (Preferencia: {})", caps.primary_vendor.label(), config.preferred_gpu_vendor);
+                if !caps.detected_gpus.is_empty() {
+                    println!("GPUs detectadas no sistema:");
+                    for g in &caps.detected_gpus {
+                        println!(
+                            "  - {} [{}] (Driver: {})",
+                            g.name,
+                            g.vendor.label(),
+                            g.driver_version.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
                 if caps.encoders.is_empty() {
                     println!("Encoders HW: nenhum detectado (usara CPU)");
                 } else {
                     println!("Encoders HW verificados (2 frames):");
                     for e in &caps.encoders {
-                        println!("  - {:?} -> {} [{}]", e.codec, e.ffmpeg_name, e.badge);
+                        if let Some(ref dev) = e.device_path {
+                            println!("  - {:?} -> {} [{} @ {}]", e.codec, e.ffmpeg_name, e.badge, dev);
+                        } else {
+                            println!("  - {:?} -> {} [{}]", e.codec, e.ffmpeg_name, e.badge);
+                        }
                     }
                 }
             } else {

@@ -12,7 +12,7 @@
   <Identity
     Name="XConversion.ShellExtension"
     Publisher="CN=XConversion"
-    Version="0.3.0.0"
+    Version="0.4.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

@@ -137,8 +137,37 @@ mod windows_impl {
 
             let (shell_sub, _) = menu_key.create_subkey("shell")?;
 
-            for (idx, preset) in matching.iter().enumerate() {
-                let item_name = format!("{:02}_{}", idx, preset.id);
+            let mut root_presets = Vec::new();
+            let mut folders: Vec<(String, Vec<&crate::config::Preset>)> = Vec::new();
+            for p in matching {
+                if p.folder_path.is_empty() {
+                    root_presets.push(p);
+                } else {
+                    let folder_name = p.folder_path[0].clone();
+                    if let Some((_, list)) = folders.iter_mut().find(|(n, _)| n == &folder_name) {
+                        list.push(p);
+                    } else {
+                        folders.push((folder_name, vec![p]));
+                    }
+                }
+            }
+
+            // Windows Explorer static cascade menus display at most 16 items per level.
+            // Keep top presets + folders + Configure presets... within 16 by placing overflow root presets into "More formats".
+            let total_entries = root_presets.len() + folders.len() + 1;
+            let (direct_roots, overflow_roots) = if total_entries > 16 {
+                let reserve = folders.len() + 2; // folders + "More formats" + "Configure presets..."
+                let keep = 16usize.saturating_sub(reserve);
+                let split_idx = keep.min(root_presets.len());
+                (&root_presets[..split_idx], &root_presets[split_idx..])
+            } else {
+                (&root_presets[..], &root_presets[..0])
+            };
+
+            let mut order_idx = 0usize;
+            for preset in direct_roots {
+                let item_name = format!("{:02}_{}", order_idx, preset.id);
+                order_idx += 1;
                 let (item_key, _) = shell_sub.create_subkey(&item_name)?;
                 item_key.set_value("MUIVerb", &preset.name)?;
                 let (cmd_key, _) = item_key.create_subkey("command")?;
@@ -146,10 +175,38 @@ mod windows_impl {
                 cmd_key.set_value("", &cmdline)?;
             }
 
-            // Add Settings entry at the bottom of the submenu
+            let mut write_folder = |folder_name: &str, items: &[&crate::config::Preset]| -> Result<()> {
+                let key_name = format!("{:02}_folder", order_idx);
+                order_idx += 1;
+                let (folder_key, _) = shell_sub.create_subkey(&key_name)?;
+                folder_key.set_value("MUIVerb", &folder_name)?;
+                folder_key.set_value("SubCommands", &"")?;
+                folder_key.set_value("Icon", &"imageres.dll,-3")?;
+                let (folder_sub, _) = folder_key.create_subkey("shell")?;
+                for (c_idx, preset) in items.iter().enumerate() {
+                    let c_name = format!("{:02}_{}", c_idx, preset.id);
+                    let (c_key, _) = folder_sub.create_subkey(&c_name)?;
+                    c_key.set_value("MUIVerb", &preset.name)?;
+                    let (cmd_key, _) = c_key.create_subkey("command")?;
+                    let cmdline = format!("\"{exe_str}\" convert --preset {} \"%1\"", preset.id);
+                    cmd_key.set_value("", &cmdline)?;
+                }
+                Ok(())
+            };
+
+            if !overflow_roots.is_empty() {
+                write_folder("More formats", overflow_roots)?;
+            }
+
+            for (folder_name, items) in &folders {
+                write_folder(folder_name, items)?;
+            }
+
+            // Add Settings entry at the bottom of the submenu with gear icon
             let (cfg_key, _) = shell_sub.create_subkey("99_settings")?;
-            cfg_key.set_value("MUIVerb", &"Configuracoes...")?;
+            cfg_key.set_value("MUIVerb", &"Configure presets...")?;
             cfg_key.set_value("CommandFlags", &0x20u32)?; // ECF_SEPARATORBEFORE
+            cfg_key.set_value("Icon", &"imageres.dll,-114")?;
             let (cfg_cmd, _) = cfg_key.create_subkey("command")?;
             cfg_cmd.set_value("", &format!("\"{exe_str}\" settings"))?;
         }
@@ -270,7 +327,7 @@ mod linux_impl {
         let home = home_dir();
         let dolphin = home.join(".local/share/kio/servicemenus/xconversion.desktop").exists();
         let nautilus = home.join(".local/share/nautilus/scripts/XConversion").exists();
-        let nemo = home.join(".local/share/nemo/actions/xconversion-mp4-h264.nemo_action").exists();
+        let nemo = home.join(".local/share/nemo/actions/xconversion-to-mp4.nemo_action").exists();
 
         let mut active = Vec::new();
         if dolphin {
@@ -305,7 +362,7 @@ mod linux_impl {
         let apps_dir = home.join(".local/share/applications");
         std::fs::create_dir_all(&apps_dir)?;
         let app_desktop = format!(
-            "[Desktop Entry]\nType=Application\nName=XConversion\nComment=Conversor universal de arquivos em Rust\nExec=\"{exe}\" %F\nTerminal=false\nCategories=AudioVideo;Utility;\n"
+            "[Desktop Entry]\nType=Application\nName=XConversion\nComment=Conversor universal de arquivos em Rust\nExec=\"{exe}\" %F\nTerminal=false\nCategories=AudioVideo;Graphics;Utility;\n"
         );
         std::fs::write(apps_dir.join("xconversion.desktop"), app_desktop)?;
 
@@ -314,28 +371,36 @@ mod linux_impl {
         std::fs::create_dir_all(&kio_dir)?;
         let action_ids: Vec<String> = enabled_presets.iter().map(|p| p.id.clone()).collect();
         let mut dolphin = format!(
-            "[Desktop Entry]\nType=Service\nMimeType=video/*;audio/*;\nActions={};\nX-KDE-Submenu=XConversion\n\n",
+            "[Desktop Entry]\nType=Service\nMimeType=video/*;audio/*;image/*;\nActions={};\nX-KDE-Submenu=XConversion\n\n",
             action_ids.join(";")
         );
         for p in &enabled_presets {
+            let label = p.display_sidebar_name();
             dolphin.push_str(&format!(
                 "[Desktop Action {}]\nName={}\nExec=\"{}\" convert --preset {} %F\n\n",
-                p.id, p.name, exe, p.id
+                p.id, label, exe, p.id
             ));
         }
         let dolphin_path = kio_dir.join("xconversion.desktop");
         std::fs::write(&dolphin_path, dolphin)?;
         std::fs::set_permissions(&dolphin_path, std::fs::Permissions::from_mode(0o755))?;
 
-        // 3. GNOME Nautilus Scripts (~/.local/share/nautilus/scripts/XConversion/<Preset>)
+        // 3. GNOME Nautilus Scripts (~/.local/share/nautilus/scripts/XConversion/[Folder/]<Preset>)
         let naut_dir = home.join(".local/share/nautilus/scripts/XConversion");
         if naut_dir.exists() {
             let _ = std::fs::remove_dir_all(&naut_dir);
         }
         std::fs::create_dir_all(&naut_dir)?;
         for p in &enabled_presets {
+            let target_dir = if p.folder_path.is_empty() {
+                naut_dir.clone()
+            } else {
+                let d = naut_dir.join(p.folder_path[0].replace('/', "-"));
+                std::fs::create_dir_all(&d)?;
+                d
+            };
             let safe_name = p.name.replace('/', "-");
-            let script_path = naut_dir.join(safe_name);
+            let script_path = target_dir.join(safe_name);
             let script = format!(
                 "#!/usr/bin/env bash\nexec \"{exe}\" convert --preset {} \"$@\"\n",
                 p.id
@@ -351,7 +416,7 @@ mod linux_impl {
             let exts = p.input_extensions.join(";");
             let action = format!(
                 "[Nemo Action]\nName=XConversion: {}\nExec=\"{}\" convert --preset {} %F\nSelection=any\nExtensions={};\n",
-                p.name, exe, p.id, exts
+                p.display_sidebar_name(), exe, p.id, exts
             );
             std::fs::write(
                 nemo_dir.join(format!("xconversion-{}.nemo_action", p.id)),

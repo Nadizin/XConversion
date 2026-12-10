@@ -8,8 +8,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
 
-use crate::config::{AppConfig, AudioCodec, Preset, VideoCodec};
+use crate::config::{
+    AppConfig, AudioCodec, OutputFormat, PostConversionAction, Preset, Rotation, VideoCodec,
+};
 use crate::gpu::{GpuCapabilities, GpuVendor};
+use crate::image_converter::{can_convert_natively, convert_image_native};
 use crate::probe::{probe_media, MediaInfo};
 
 #[cfg(windows)]
@@ -18,6 +21,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConversionBackend {
     Remux,
+    NativeRust { label: String },
     Gpu { label: String, encoder: String },
     Cpu { encoder: String },
     CpuFallback { encoder: String, gpu_error: String },
@@ -27,6 +31,7 @@ impl ConversionBackend {
     pub fn badge(&self) -> String {
         match self {
             ConversionBackend::Remux => "REMUX".into(),
+            ConversionBackend::NativeRust { label } => label.clone(),
             ConversionBackend::Gpu { label, .. } => label.clone(),
             ConversionBackend::Cpu { .. } => "CPU".into(),
             ConversionBackend::CpuFallback { .. } => "CPU FALLBACK".into(),
@@ -97,8 +102,8 @@ pub struct ConversionJob {
 }
 
 pub struct ConversionManager {
-    ffmpeg_path: PathBuf,
-    ffprobe_path: PathBuf,
+    ffmpeg_path: Option<PathBuf>,
+    ffprobe_path: Option<PathBuf>,
     gpu: Arc<GpuCapabilities>,
     config: Arc<AppConfig>,
     semaphore: Arc<Semaphore>,
@@ -106,19 +111,31 @@ pub struct ConversionManager {
 
 impl ConversionManager {
     pub fn new(
-        ffmpeg_path: PathBuf,
-        ffprobe_path: PathBuf,
-        gpu: GpuCapabilities,
+        ffmpeg_path: Option<PathBuf>,
+        ffprobe_path: Option<PathBuf>,
+        gpu: Option<GpuCapabilities>,
         config: AppConfig,
     ) -> Self {
         let concurrency = config.max_concurrent_gpu_jobs.clamp(1, 8);
+        let default_gpu = gpu.unwrap_or(GpuCapabilities {
+            ffmpeg_signature: String::new(),
+            gpu_name: None,
+            driver_version: None,
+            primary_vendor: GpuVendor::CpuOnly,
+            encoders: Vec::new(),
+        });
         Self {
             ffmpeg_path,
             ffprobe_path,
-            gpu: Arc::new(gpu),
+            gpu: Arc::new(default_gpu),
             config: Arc::new(config),
             semaphore: Arc::new(Semaphore::new(concurrency)),
         }
+    }
+
+    pub fn needs_ffmpeg(jobs: &[ConversionJob]) -> bool {
+        jobs.iter()
+            .any(|j| !can_convert_natively(&j.input, &j.preset))
     }
 
     pub async fn run_batch(
@@ -130,7 +147,8 @@ impl ConversionManager {
         let mut handles = Vec::with_capacity(jobs.len());
 
         for job in jobs {
-            let output = resolve_output_path(&job.input, &job.preset, self.config.overwrite_existing);
+            let output =
+                resolve_output_path(&job.input, &job.preset, self.config.overwrite_existing);
             let _ = tx.send(ConversionEvent::Queued {
                 job_id: job.id,
                 input: job.input.clone(),
@@ -156,7 +174,14 @@ impl ConversionManager {
                     return;
                 }
                 execute_single_job(
-                    job, output, &ffmpeg, &ffprobe, &gpu, &config, &tx_clone, cancel,
+                    job,
+                    output,
+                    ffmpeg.as_deref(),
+                    ffprobe.as_deref(),
+                    &gpu,
+                    &config,
+                    &tx_clone,
+                    cancel,
                 )
                 .await;
             }));
@@ -172,19 +197,91 @@ impl ConversionManager {
 async fn execute_single_job(
     job: ConversionJob,
     output: PathBuf,
-    ffmpeg_path: &Path,
-    ffprobe_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    ffprobe_path: Option<&Path>,
     gpu: &GpuCapabilities,
     config: &AppConfig,
     tx: &mpsc::UnboundedSender<ConversionEvent>,
     cancel_flag: Arc<AtomicBool>,
 ) {
     let started_at = std::time::Instant::now();
-    let media = probe_media(ffprobe_path, &job.input).await.unwrap_or_default();
     let input_size = std::fs::metadata(&job.input).map(|m| m.len()).unwrap_or(0);
 
-    let (primary_backend, primary_args) =
-        build_ffmpeg_args(&job.input, &output, &job.preset, &media, gpu, config.prefer_gpu, false);
+    // 1. Pure-Rust Instant Image Pipeline (PNG/JPG/WebP/ICO/BMP/TIFF/SVG)
+    if can_convert_natively(&job.input, &job.preset) {
+        let backend = ConversionBackend::NativeRust {
+            label: "RUST NATIVO".into(),
+        };
+        let _ = tx.send(ConversionEvent::Started {
+            job_id: job.id,
+            backend: backend.clone(),
+            duration_secs: 0.0,
+        });
+
+        let inp = job.input.clone();
+        let out = output.clone();
+        let preset_clone = job.preset.clone();
+        let res = tokio::task::spawn_blocking(move || convert_image_native(&inp, &out, &preset_clone))
+            .await;
+
+        match res {
+            Ok(Ok(())) => {
+                let output_size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                let _ = apply_post_action(&job.input, job.preset.post_action);
+                let _ = tx.send(ConversionEvent::Completed {
+                    job_id: job.id,
+                    result: ConversionResult {
+                        input: job.input,
+                        output,
+                        backend,
+                        elapsed_secs: started_at.elapsed().as_secs_f64(),
+                        input_size_bytes: input_size,
+                        output_size_bytes: output_size,
+                    },
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = std::fs::remove_file(&output);
+                let _ = tx.send(ConversionEvent::Failed {
+                    job_id: job.id,
+                    error: format!("{err:#}"),
+                });
+            }
+            Err(join_err) => {
+                let _ = std::fs::remove_file(&output);
+                let _ = tx.send(ConversionEvent::Failed {
+                    job_id: job.id,
+                    error: format!("Erro na thread de imagem: {join_err}"),
+                });
+            }
+        }
+        return;
+    }
+
+    // 2. FFmpeg Pipeline (Video / Audio / AVIF / HEIC images)
+    let Some(ffmpeg_path) = ffmpeg_path else {
+        let _ = tx.send(ConversionEvent::Failed {
+            job_id: job.id,
+            error: "Motor FFmpeg nao disponivel para este formato.".into(),
+        });
+        return;
+    };
+
+    let media = if let Some(fp) = ffprobe_path {
+        probe_media(fp, &job.input).await.unwrap_or_default()
+    } else {
+        MediaInfo::default()
+    };
+
+    let (primary_backend, primary_args) = build_ffmpeg_args(
+        &job.input,
+        &output,
+        &job.preset,
+        &media,
+        gpu,
+        config.prefer_gpu,
+        false,
+    );
 
     let _ = tx.send(ConversionEvent::Started {
         job_id: job.id,
@@ -204,6 +301,7 @@ async fn execute_single_job(
     {
         Ok(()) => {
             let output_size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+            let _ = apply_post_action(&job.input, job.preset.post_action);
             let _ = tx.send(ConversionEvent::Completed {
                 job_id: job.id,
                 result: ConversionResult {
@@ -264,6 +362,7 @@ async fn execute_single_job(
                 {
                     Ok(()) => {
                         let output_size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                        let _ = apply_post_action(&job.input, job.preset.post_action);
                         let _ = tx.send(ConversionEvent::Completed {
                             job_id: job.id,
                             result: ConversionResult {
@@ -294,6 +393,18 @@ async fn execute_single_job(
                     error: gpu_err,
                 });
             }
+        }
+    }
+}
+
+pub fn apply_post_action(input: &Path, action: PostConversionAction) -> Result<()> {
+    match action {
+        PostConversionAction::None => Ok(()),
+        PostConversionAction::MoveToTrash => {
+            trash::delete(input).with_context(|| format!("Falha ao mover para lixeira: {}", input.display()))
+        }
+        PostConversionAction::DeleteInput => {
+            std::fs::remove_file(input).with_context(|| format!("Falha ao excluir: {}", input.display()))
         }
     }
 }
@@ -433,7 +544,6 @@ async fn run_ffmpeg_with_progress(
         let msg = if trimmed.is_empty() {
             format!("FFmpeg encerrou com codigo {:?}", status.code())
         } else {
-            // Keep the last 12 lines of stderr for concise diagnostics
             trimmed
                 .lines()
                 .rev()
@@ -452,11 +562,17 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
     if !preset.allow_remux {
         return false;
     }
-    // Never remux if resizing, changing FPS, or targeting compression/low quality
+    if preset.category == "Image" {
+        return false;
+    }
+    // Never remux if resizing, rotating, changing FPS, stripping audio, or targeting compression/low quality
     if preset.max_height.is_some()
         || preset.max_width.is_some()
+        || preset.scale_percent != 100
+        || preset.rotation != Rotation::None
         || preset.target_fps.is_some()
-        || matches!(preset.quality, crate::config::QualityProfile::Compressed | crate::config::QualityProfile::Low)
+        || !preset.audio_enabled
+        || preset.quality_percent < 70
     {
         return false;
     }
@@ -468,7 +584,7 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
         .to_ascii_lowercase();
     let out_ext = preset.output_extension.to_ascii_lowercase();
 
-    // Only smart-remux when changing container (if user converts mp4 -> mp4, they likely want re-encode)
+    // Only smart-remux when changing container (if user converts mp4 -> mp4, they want re-encode)
     if input_ext == out_ext {
         return false;
     }
@@ -487,7 +603,7 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
         .as_ref()
         .map(|a| a.codec_name.to_ascii_lowercase());
 
-    // Strict codec compatibility check:
+    // Strict H.264 compatibility check:
     // If preset targets H.264, ONLY allow remux when input is ALREADY 8-bit H.264 (yuv420p/nv12).
     // HEVC (H.265), AV1, VP9, 10-bit streams, etc. will ALWAYS be transcoded to universal H.264!
     let v_ok = match preset.video_codec {
@@ -499,7 +615,7 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
         VideoCodec::Hevc => matches!(vcodec.as_str(), "hevc" | "h265"),
         VideoCodec::Av1 => vcodec == "av1",
         VideoCodec::Vp9 => vcodec == "vp9",
-        VideoCodec::Gif | VideoCodec::None => false,
+        VideoCodec::Theora | VideoCodec::Gif | VideoCodec::None => false,
     };
 
     if !v_ok {
@@ -515,6 +631,36 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
         "mkv" => true,
         _ => false,
     }
+}
+
+fn build_video_filters(preset: &Preset, needs_even_scale: bool) -> Vec<String> {
+    let mut vf_parts: Vec<String> = Vec::new();
+
+    match preset.rotation {
+        Rotation::None => {}
+        Rotation::Deg90 => vf_parts.push("transpose=1".into()),
+        Rotation::Deg180 => vf_parts.push("transpose=2,transpose=2".into()),
+        Rotation::Deg270 => vf_parts.push("transpose=2".into()),
+    }
+
+    if let Some(fps) = preset.target_fps {
+        vf_parts.push(format!("fps={fps}"));
+    }
+
+    if let Some(max_h) = preset.max_height {
+        vf_parts.push(format!("scale=-2:'min({max_h},ih)':flags=lanczos"));
+    } else if let Some(max_w) = preset.max_width {
+        vf_parts.push(format!("scale='min({max_w},iw)':-2:flags=lanczos"));
+    } else if preset.scale_percent > 0 && preset.scale_percent < 100 {
+        let pct = preset.scale_percent;
+        vf_parts.push(format!(
+            "scale=trunc(iw*{pct}/100/2)*2:trunc(ih*{pct}/100/2)*2:flags=lanczos"
+        ));
+    } else if needs_even_scale {
+        vf_parts.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
+    }
+
+    vf_parts
 }
 
 pub fn build_ffmpeg_args(
@@ -536,7 +682,53 @@ pub fn build_ffmpeg_args(
         "-nostats".into(),
     ];
 
-    // 1. Smart Remux path (1-second lossless container switch)
+    // 0. FFmpeg Image fallback path (e.g. AVIF output or HEIC/AVIF input)
+    if preset.category == "Image" {
+        args.push("-i".into());
+        args.push(input.to_string_lossy().into_owned());
+        let vf = build_video_filters(preset, false);
+        if !vf.is_empty() {
+            args.extend(["-vf".into(), vf.join(",")]);
+        }
+        args.extend(["-frames:v".into(), "1".into()]);
+        match preset.output_format {
+            OutputFormat::Avif => {
+                let crf = preset.cpu_crf().clamp(18, 48);
+                args.extend([
+                    "-c:v".into(),
+                    "libaom-av1".into(),
+                    "-still-picture".into(),
+                    "1".into(),
+                    "-crf".into(),
+                    crf.to_string(),
+                ]);
+            }
+            OutputFormat::Webp => {
+                args.extend([
+                    "-c:v".into(),
+                    "libwebp".into(),
+                    "-q:v".into(),
+                    preset.quality_percent.clamp(1, 100).to_string(),
+                ]);
+            }
+            OutputFormat::Jpg => {
+                let qscale = (31.0 - (preset.quality_percent.clamp(1, 100) as f32 / 100.0) * 29.0)
+                    .round()
+                    .clamp(2.0, 31.0) as u8;
+                args.extend(["-q:v".into(), qscale.to_string()]);
+            }
+            _ => {}
+        }
+        args.push(output.to_string_lossy().into_owned());
+        return (
+            ConversionBackend::Cpu {
+                encoder: "ffmpeg-image".into(),
+            },
+            args,
+        );
+    }
+
+    // 1. Smart Remux path (1-second lossless container switch when strictly compatible)
     if !force_cpu && can_smart_remux(input, preset, media) {
         args.push("-i".into());
         args.push(input.to_string_lossy().into_owned());
@@ -580,9 +772,26 @@ pub fn build_ffmpeg_args(
         }
         VideoCodec::Gif => {
             let fps = preset.target_fps.unwrap_or(15);
-            let max_w = preset.max_width.unwrap_or(720);
+            let mut scale_expr = if let Some(max_w) = preset.max_width {
+                format!("scale='min({max_w},iw)':-1:flags=lanczos")
+            } else if preset.scale_percent > 0 && preset.scale_percent < 100 {
+                let pct = preset.scale_percent;
+                format!("scale=trunc(iw*{pct}/100/2)*2:trunc(ih*{pct}/100/2)*2:flags=lanczos")
+            } else {
+                "scale='min(720,iw)':-1:flags=lanczos".into()
+            };
+            if let Some(max_h) = preset.max_height {
+                scale_expr = format!("scale=-2:'min({max_h},ih)':flags=lanczos");
+            }
+            let max_colors = if preset.quality_percent <= 45 { 96 } else { 256 };
+            let rot_prefix = match preset.rotation {
+                Rotation::None => String::new(),
+                Rotation::Deg90 => "transpose=1,".into(),
+                Rotation::Deg180 => "transpose=2,transpose=2,".into(),
+                Rotation::Deg270 => "transpose=2,".into(),
+            };
             let vf = format!(
-                "fps={fps},scale='min({max_w},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+                "{rot_prefix}fps={fps},{scale_expr},split[s0][s1];[s0]palettegen=max_colors={max_colors}:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
             );
             args.extend(["-vf".into(), vf, "-loop".into(), "0".into()]);
             ConversionBackend::Cpu {
@@ -597,18 +806,10 @@ pub fn build_ffmpeg_args(
                 .map(|(w, h)| w % 2 != 0 || h % 2 != 0)
                 .unwrap_or(false);
 
-            let mut base_vf: Vec<String> = Vec::new();
-            if let Some(fps) = preset.target_fps {
-                base_vf.push(format!("fps={fps}"));
-            }
-            if let Some(max_h) = preset.max_height {
-                // Downscale preserving aspect ratio, force even width (-2), never upscale
-                base_vf.push(format!("scale=-2:'min({max_h},ih)':flags=lanczos"));
-            } else if let Some(max_w) = preset.max_width {
-                base_vf.push(format!("scale='min({max_w},iw)':-2:flags=lanczos"));
-            } else if needs_even_scale {
-                base_vf.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
-            }
+            let base_vf = build_video_filters(preset, needs_even_scale);
+            let cq = preset.nvenc_cq();
+            let crf = preset.cpu_crf();
+            let is_low_quality = preset.quality_percent <= 45;
 
             if let Some(hw) = hw_enc {
                 let mut vf_parts = base_vf;
@@ -623,29 +824,32 @@ pub fn build_ffmpeg_args(
 
                 match hw.vendor {
                     GpuVendor::Nvidia => {
-                        // RTX 5060 / Blackwell & Turing+ NVENC best-practice flags:
-                        // No unstable CUDA filter graphs, pure VBR CQ mode, spatial AQ, universal 8-bit yuv420p.
                         args.extend([
                             "-preset".into(),
-                            preset.quality.nvenc_preset().into(),
+                            preset.encoding_speed.nvenc_preset().into(),
                             "-rc".into(),
                             "vbr".into(),
                             "-cq".into(),
-                            preset.quality.nvenc_cq().to_string(),
+                            cq.to_string(),
                             "-b:v".into(),
                             "0".into(),
-                            "-spatial-aq".into(),
-                            "1".into(),
                             "-pix_fmt".into(),
                             "yuv420p".into(),
                         ]);
+                        if is_low_quality {
+                            // Force true low-bitrate compression on NVENC (disable spatial AQ inflation & set qmin)
+                            let qmin = cq.saturating_sub(4);
+                            args.extend(["-qmin".into(), qmin.to_string()]);
+                        } else {
+                            args.extend(["-spatial-aq".into(), "1".into()]);
+                        }
                         if codec == VideoCodec::H264 {
                             args.extend(["-profile:v".into(), "high".into()]);
                         }
                     }
                     GpuVendor::Amd => {
                         if is_vaapi {
-                            args.extend(["-qp".into(), preset.quality.nvenc_cq().to_string()]);
+                            args.extend(["-qp".into(), cq.to_string()]);
                         } else {
                             args.extend([
                                 "-quality".into(),
@@ -653,9 +857,9 @@ pub fn build_ffmpeg_args(
                                 "-rc".into(),
                                 "cqp".into(),
                                 "-qp_i".into(),
-                                preset.quality.nvenc_cq().to_string(),
+                                cq.to_string(),
                                 "-qp_p".into(),
-                                preset.quality.nvenc_cq().to_string(),
+                                cq.to_string(),
                                 "-pix_fmt".into(),
                                 "yuv420p".into(),
                             ]);
@@ -664,7 +868,7 @@ pub fn build_ffmpeg_args(
                     GpuVendor::Intel => {
                         args.extend([
                             "-global_quality".into(),
-                            preset.quality.nvenc_cq().to_string(),
+                            cq.to_string(),
                             "-pix_fmt".into(),
                             "yuv420p".into(),
                         ]);
@@ -686,11 +890,11 @@ pub fn build_ffmpeg_args(
                         "libx264",
                         vec![
                             "-preset".into(),
-                            "medium".into(),
+                            preset.encoding_speed.x264_preset().into(),
                             "-profile:v".into(),
                             "high".into(),
                             "-crf".into(),
-                            preset.quality.cpu_crf().to_string(),
+                            crf.to_string(),
                             "-pix_fmt".into(),
                             "yuv420p".into(),
                         ],
@@ -699,9 +903,9 @@ pub fn build_ffmpeg_args(
                         "libx265",
                         vec![
                             "-preset".into(),
-                            "medium".into(),
+                            preset.encoding_speed.x264_preset().into(),
                             "-crf".into(),
-                            (preset.quality.cpu_crf() + 3).to_string(),
+                            crf.saturating_add(3).min(51).to_string(),
                             "-pix_fmt".into(),
                             "yuv420p".into(),
                         ],
@@ -712,7 +916,7 @@ pub fn build_ffmpeg_args(
                             "-preset".into(),
                             "6".into(),
                             "-crf".into(),
-                            (preset.quality.cpu_crf() + 7).to_string(),
+                            crf.saturating_add(6).min(63).to_string(),
                             "-pix_fmt".into(),
                             "yuv420p".into(),
                         ],
@@ -721,7 +925,7 @@ pub fn build_ffmpeg_args(
                         "libvpx-vp9",
                         vec![
                             "-crf".into(),
-                            (preset.quality.cpu_crf() + 8).to_string(),
+                            crf.saturating_add(6).min(63).to_string(),
                             "-b:v".into(),
                             "0".into(),
                             "-row-mt".into(),
@@ -732,6 +936,15 @@ pub fn build_ffmpeg_args(
                             "4".into(),
                         ],
                     ),
+                    VideoCodec::Theora => {
+                        let q = ((preset.quality_percent as f32 / 100.0) * 9.0 + 1.0)
+                            .round()
+                            .clamp(1.0, 10.0) as u8;
+                        (
+                            "libtheora",
+                            vec!["-q:v".into(), q.to_string(), "-pix_fmt".into(), "yuv420p".into()],
+                        )
+                    }
                     _ => ("libx264", vec![]),
                 };
                 args.extend(["-c:v".into(), enc.into()]);
@@ -744,34 +957,32 @@ pub fn build_ffmpeg_args(
     };
 
     // 3. Audio encoding stage
-    match preset.audio_codec {
-        AudioCodec::None => {
-            args.push("-an".into());
-        }
-        AudioCodec::Copy => {
-            args.extend(["-c:a".into(), "copy".into()]);
-        }
-        AudioCodec::Aac => {
-            let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(192));
-            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), br]);
-        }
-        AudioCodec::Mp3 => {
-            let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(320));
-            args.extend(["-c:a".into(), "libmp3lame".into(), "-b:a".into(), br]);
-        }
-        AudioCodec::Pcm => {
-            args.extend(["-c:a".into(), "pcm_s16le".into()]);
-        }
-        AudioCodec::Flac => {
-            args.extend(["-c:a".into(), "flac".into(), "-compression_level".into(), "5".into()]);
-        }
-        AudioCodec::Vorbis => {
-            let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(192));
-            args.extend(["-c:a".into(), "libvorbis".into(), "-b:a".into(), br]);
-        }
-        AudioCodec::Opus => {
-            let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(128));
-            args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), br]);
+    if !preset.audio_enabled || preset.audio_codec == AudioCodec::None {
+        args.push("-an".into());
+    } else {
+        match preset.audio_codec {
+            AudioCodec::None => args.push("-an".into()),
+            AudioCodec::Copy => args.extend(["-c:a".into(), "copy".into()]),
+            AudioCodec::Aac => {
+                let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(192));
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), br]);
+            }
+            AudioCodec::Mp3 => {
+                let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(320));
+                args.extend(["-c:a".into(), "libmp3lame".into(), "-b:a".into(), br]);
+            }
+            AudioCodec::Pcm => args.extend(["-c:a".into(), "pcm_s16le".into()]),
+            AudioCodec::Flac => {
+                args.extend(["-c:a".into(), "flac".into(), "-compression_level".into(), "5".into()]);
+            }
+            AudioCodec::Vorbis => {
+                let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(192));
+                args.extend(["-c:a".into(), "libvorbis".into(), "-b:a".into(), br]);
+            }
+            AudioCodec::Opus => {
+                let br = format!("{}k", preset.audio_bitrate_kbps.unwrap_or(128));
+                args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), br]);
+            }
         }
     }
 
@@ -787,17 +998,44 @@ pub fn build_ffmpeg_args(
     (backend, args)
 }
 
-/// Computes a safe non-destructive output path next to the input file.
-pub fn resolve_output_path(input: &Path, preset: &Preset, overwrite: bool) -> PathBuf {
+/// Expands FileConverter-style `(p)(f)` template into a concrete path (without extension).
+pub fn render_template_base(input: &Path, preset: &Preset) -> PathBuf {
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let suffix = preset.output_suffix.as_deref().unwrap_or("");
+
+    let tpl = preset.filename_template.trim();
+    if tpl.is_empty() || tpl == "(p)(f)" {
+        let suffix = preset.output_suffix.as_deref().unwrap_or("");
+        return parent.join(format!("{stem}{suffix}"));
+    }
+
+    let mut parent_with_sep = parent.to_string_lossy().to_string();
+    if !parent_with_sep.is_empty()
+        && !parent_with_sep.ends_with(std::path::MAIN_SEPARATOR)
+        && !parent_with_sep.ends_with('/')
+        && !parent_with_sep.ends_with('\\')
+    {
+        parent_with_sep.push(std::path::MAIN_SEPARATOR);
+    }
+
+    let rendered = tpl.replace("(p)", &parent_with_sep).replace("(f)", stem);
+    PathBuf::from(rendered)
+}
+
+/// Computes a safe non-destructive output path based on `filename_template` and `overwrite`.
+pub fn resolve_output_path(input: &Path, preset: &Preset, overwrite: bool) -> PathBuf {
+    let base_no_ext = render_template_base(input, preset);
+    let parent = base_no_ext.parent().unwrap_or_else(|| Path::new("."));
+    let stem = base_no_ext
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
     let ext = preset.output_extension.trim_start_matches('.');
 
-    let base_candidate = parent.join(format!("{stem}{suffix}.{ext}"));
+    let base_candidate = parent.join(format!("{stem}.{ext}"));
     if overwrite && base_candidate != input {
         return base_candidate;
     }
@@ -806,12 +1044,12 @@ pub fn resolve_output_path(input: &Path, preset: &Preset, overwrite: bool) -> Pa
     }
 
     for idx in 1..=999 {
-        let candidate = parent.join(format!("{stem}{suffix} ({idx}).{ext}"));
+        let candidate = parent.join(format!("{stem} ({idx}).{ext}"));
         if !candidate.exists() {
             return candidate;
         }
     }
-    parent.join(format!("{stem}{suffix}_converted.{ext}"))
+    parent.join(format!("{stem}_converted.{ext}"))
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -857,13 +1095,15 @@ pub fn validate_input_file(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::default_presets;
+    use crate::gpu::HardwareEncoder;
     use crate::probe::StreamInfo;
+    use image::{ImageBuffer, Rgba};
 
     #[test]
     fn remux_allowed_for_mkv_to_mp4_h264_aac() {
         let preset = default_presets()
             .into_iter()
-            .find(|p| p.id == "mp4-h264")
+            .find(|p| p.id == "to-mp4")
             .unwrap();
         let media = MediaInfo {
             duration_secs: 10.0,
@@ -886,7 +1126,6 @@ mod tests {
         };
 
         assert!(can_smart_remux(Path::new("clip.mkv"), &preset, &media));
-        // Same container should re-encode instead of copying itself
         assert!(!can_smart_remux(Path::new("clip.mp4"), &preset, &media));
     }
 
@@ -894,7 +1133,7 @@ mod tests {
     fn hevc_and_av1_never_remux_when_target_is_h264() {
         let preset = default_presets()
             .into_iter()
-            .find(|p| p.id == "mp4-h264")
+            .find(|p| p.id == "to-mp4")
             .unwrap();
 
         for (codec, pix) in [
@@ -929,12 +1168,52 @@ mod tests {
     }
 
     #[test]
-    fn mp4_720p_applies_downscale_filter_and_h264_profile() {
+    fn mp4_low_quality_uses_aggressive_nvenc_cq_and_qmin_without_spatial_aq() {
         let preset = default_presets()
             .into_iter()
-            .find(|p| p.id == "mp4-720p")
+            .find(|p| p.id == "to-mp4-low")
             .unwrap();
-        let media = MediaInfo::default();
+        assert_eq!(preset.quality_percent, 35);
+        assert_eq!(preset.nvenc_cq(), 38);
+
+        let gpu = GpuCapabilities {
+            ffmpeg_signature: "test".into(),
+            gpu_name: Some("RTX 5060".into()),
+            driver_version: Some("616.92".into()),
+            primary_vendor: GpuVendor::Nvidia,
+            encoders: vec![HardwareEncoder {
+                codec: VideoCodec::H264,
+                ffmpeg_name: "h264_nvenc".into(),
+                vendor: GpuVendor::Nvidia,
+                badge: "NVENC".into(),
+            }],
+        };
+
+        let (_, args) = build_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("in_low.mp4"),
+            &preset,
+            &MediaInfo::default(),
+            &gpu,
+            true,
+            false,
+        );
+
+        assert!(args.contains(&"38".to_string()));
+        assert!(args.contains(&"-qmin".to_string()));
+        assert!(!args.contains(&"-spatial-aq".to_string()));
+    }
+
+    #[test]
+    fn scale_720p_and_rotate_right_generate_expected_filters() {
+        let scale_preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "scale-720p-mp4")
+            .unwrap();
+        let rot_preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "rotate-right-mp4")
+            .unwrap();
         let gpu = GpuCapabilities {
             ffmpeg_signature: "test".into(),
             gpu_name: None,
@@ -943,28 +1222,81 @@ mod tests {
             encoders: vec![],
         };
 
-        let (_, args) = build_ffmpeg_args(
+        let (_, s_args) = build_ffmpeg_args(
             Path::new("in.mkv"),
             Path::new("in_720p.mp4"),
-            &preset,
-            &media,
+            &scale_preset,
+            &MediaInfo::default(),
             &gpu,
             false,
             true,
         );
-        assert!(args.iter().any(|a| a.contains("min(720,ih)")));
-        assert!(args.iter().any(|a| a == "libx264"));
-        assert!(args.iter().any(|a| a == "high"));
+        assert!(s_args.iter().any(|a| a.contains("min(720,ih)")));
+
+        let (_, r_args) = build_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("in_rotR.mp4"),
+            &rot_preset,
+            &MediaInfo::default(),
+            &gpu,
+            false,
+            true,
+        );
+        assert!(r_args.iter().any(|a| a.contains("transpose=1")));
     }
 
     #[test]
-    fn output_path_adds_suffix_and_avoids_self_overwrite() {
+    fn template_expansion_handles_low_suffix_and_parent() {
         let preset = default_presets()
             .into_iter()
-            .find(|p| p.id == "mp4-av1")
+            .find(|p| p.id == "to-mp4-low")
             .unwrap();
-        let out = resolve_output_path(Path::new("video.mkv"), &preset, false);
-        assert_eq!(out.file_name().unwrap().to_str().unwrap(), "video_av1.mp4");
+        let input = Path::new("dir_test").join("clip.mp4");
+        let out = resolve_output_path(&input, &preset, false);
+        assert_eq!(out.file_name().unwrap().to_str().unwrap(), "clip_low.mp4");
+    }
+
+    #[test]
+    fn native_rust_image_pipeline_converts_scales_and_rotates() {
+        let tmp = std::env::temp_dir().join("xconversion_img_unit_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let src_png = tmp.join("sample.png");
+        let img = ImageBuffer::from_pixel(400u32, 200u32, Rgba([20u8, 120, 220, 128]));
+        img.save(&src_png).unwrap();
+
+        // 1. PNG -> JPG
+        let jpg_preset = default_presets().into_iter().find(|p| p.id == "to-jpg").unwrap();
+        let jpg_out = tmp.join("sample.jpg");
+        convert_image_native(&src_png, &jpg_out, &jpg_preset).unwrap();
+        let jpg_dim = image::image_dimensions(&jpg_out).unwrap();
+        assert_eq!(jpg_dim, (400, 200));
+
+        // 2. PNG -> Scale 50% PNG
+        let scale_preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "scale-50-png")
+            .unwrap();
+        let scale_out = tmp.join("sample_50p.png");
+        convert_image_native(&src_png, &scale_out, &scale_preset).unwrap();
+        assert_eq!(image::image_dimensions(&scale_out).unwrap(), (200, 100));
+
+        // 3. PNG -> Rotate Right PNG (400x200 -> 200x400)
+        let rot_preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "rotate-right-png")
+            .unwrap();
+        let rot_out = tmp.join("sample_rotR.png");
+        convert_image_native(&src_png, &rot_out, &rot_preset).unwrap();
+        assert_eq!(image::image_dimensions(&rot_out).unwrap(), (200, 400));
+
+        // 4. PNG -> ICO
+        let ico_preset = default_presets().into_iter().find(|p| p.id == "to-ico").unwrap();
+        let ico_out = tmp.join("sample.ico");
+        convert_image_native(&src_png, &ico_out, &ico_preset).unwrap();
+        assert!(std::fs::metadata(&ico_out).unwrap().len() > 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
-

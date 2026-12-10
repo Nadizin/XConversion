@@ -9,9 +9,12 @@ Conversor universal de arquivos **100% em Rust** inspirado na praticidade instan
    - Baixa automaticamente sob demanda um **FFmpeg moderno (9.1+ no Windows / master GPL no Linux)** em vez de depender de binários antigos de 2023.
    - Faz um **probe real de 2 frames** em cada encoder (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`, `amf`, `qsv`, `vaapi`) para garantir que o codec realmente funciona no driver instalado.
    - Usa **`-progress pipe:1`** com drenagem assíncrona separada de `stdout` e `stderr`, eliminando deadlocks de buffer que congelavam a barra de progresso no meio.
-   - **Compatibilidade máxima H.264:** todos os presets principais de MP4/MOV/MKV garantem saída em **H.264 8-bit (`yuv420p`, profile `high`) + AAC + `+faststart`**, transcodificando automaticamente vídeos vindos em **H.265/HEVC**, **AV1**, **VP9** ou **10-bit** para máxima compatibilidade com qualquer app/player/editor.
-   - **Presets prontos de compressão e baixa resolução (estilo FileConverter):** `MP4 (H.264 Compatível)`, `MP4 (Comprimido)`, `MP4 (Baixa Qualidade)`, `MP4 (720p Leve)` e `MP4 (480p Baixa Res.)`, além de extração de áudio (`MP3`, `WAV`, `FLAC`, `OGG`, `OPUS`) e `GIF`.
-   - **Smart Remux seguro:** só faz `-c copy` instantâneo quando a entrada já é estritamente **H.264 8-bit + AAC/MP3** (e sem redução de qualidade/resolução).
+   - **Compatibilidade máxima H.264:** `To Mp4` e `To Mkv` garantem saída em **H.264 8-bit (`yuv420p`, profile `high`) + AAC + `+faststart`**, transcodificando automaticamente vídeos vindos em **H.265/HEVC**, **AV1**, **VP9** ou **10-bit** para máxima compatibilidade com qualquer app/player/editor.
+   - **Submenu & Presets completos estilo File Converter (Vídeo + Áudio + Imagem):**
+     - **Vídeo & Áudio:** `To Mkv`, `To Mp4`, `To Mp4 (low quality)` (compressão agressiva real), `To Webm`, `To Ogv`, `To Avi`, `To Gif`, `To Gif (low quality)`, `To Ogg`, `To Flac`, `To Wav`, `To Mp3`, `To Aac`.
+     - **Imagens (100% nativo em Rust, instantâneo sem FFmpeg):** `To Png`, `To Webp`, `To Avif`, `To Jpg`, `To Jpg (low quality)`, `To Ico`, `To Bmp`, `To Tiff` (com entrada inclusive para `.svg`).
+     - **Subpastas organizadas:** `Scale 75%`, `Scale 50%`, `Scale 25%`, `Scale 720p`, `Scale 1080p`, `Rotate left`, `Rotate right` e `Configure presets...`.
+   - **Smart Remux seguro:** só faz `-c copy` instantâneo quando a entrada já é estritamente **H.264 8-bit + AAC/MP3** (e sem redução de qualidade/escala/rotação).
    - **Fallback automático para CPU:** se qualquer vídeo/filtro incompatível falhar na GPU, o motor cai automaticamente para `libx264`/`libx265`/`libsvtav1` sem interromper seu lote.
 3. **Interface AMOLED Nativa (`iced` + `tiny-skia`):** abre instantaneamente (~30–50 ms), usa ~15–25 MB de RAM enquanto converte e não disputa contexto/VRAM da GPU com o NVENC.
 4. **Multiplataforma (Windows + Linux):**
@@ -34,7 +37,7 @@ Conversor universal de arquivos **100% em Rust** inspirado na praticidade instan
 ### Windows 11 / 10
 1. Baixe **`XConversion-Setup-windows-x86_64.exe`** na aba **Releases**.
 2. Dê dois cliques e avance (**Instalar**) — o setup instala como um programa nativo do Windows (com ícone próprio, Menu Iniciar, *Aplicativos Instalados* e desinstalador limpo) e **já registra automaticamente o menu do botão direito**.
-3. Clique com o botão direito em qualquer vídeo ou áudio → **XConversion**.
+3. Clique com o botão direito em qualquer vídeo, áudio ou imagem → **XConversion**.
    - *Dica Windows 11:* com o **Modo de Desenvolvedor** ativo nas Configurações do Windows, o instalador também registra automaticamente o **Sparse MSIX Package** para o submenu aparecer direto no primeiro clique do menu moderno do Windows 11 (além do menu clássico que já funciona automaticamente).
 
 ### Linux

@@ -1,4 +1,4 @@
-use iced::widget::{button, container, progress_bar};
+use iced::widget::{button, checkbox, container, pick_list, progress_bar, slider, text_input};
 use iced::{Border, Color, Theme};
 
 // Pure AMOLED Black & White palette
@@ -147,6 +147,163 @@ pub fn tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::St
                 ..Default::default()
             }
         }
+    }
+}
+
+pub fn sidebar_item_button(
+    selected: bool,
+    enabled: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        if selected {
+            button::Style {
+                background: Some(TEXT_PRIMARY.into()),
+                text_color: BG_PURE_BLACK,
+                border: Border {
+                    color: TEXT_PRIMARY,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }
+        } else {
+            let bg = match status {
+                button::Status::Hovered => BG_ELEVATED,
+                _ => BG_PURE_BLACK,
+            };
+            let txt = if enabled {
+                TEXT_PRIMARY
+            } else {
+                Color::from_rgb(0.38, 0.38, 0.38)
+            };
+            button::Style {
+                background: Some(bg.into()),
+                text_color: txt,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }
+        }
+    }
+}
+
+pub fn segment_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        if active {
+            button::Style {
+                background: Some(TEXT_PRIMARY.into()),
+                text_color: BG_PURE_BLACK,
+                border: Border {
+                    color: TEXT_PRIMARY,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }
+        } else {
+            let bg = match status {
+                button::Status::Hovered => BG_ELEVATED,
+                _ => BG_SURFACE,
+            };
+            button::Style {
+                background: Some(bg.into()),
+                text_color: TEXT_MUTED,
+                border: Border {
+                    color: BORDER_SUBTLE,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }
+        }
+    }
+}
+
+pub fn amoled_slider(_theme: &Theme, status: slider::Status) -> slider::Style {
+    let handle_bg = match status {
+        slider::Status::Hovered | slider::Status::Dragged => TEXT_PRIMARY,
+        slider::Status::Active => Color::from_rgb(0.92, 0.92, 0.92),
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (TEXT_PRIMARY.into(), BORDER_SUBTLE.into()),
+            width: 4.0,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 2.0.into(),
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 7.0 },
+            background: handle_bg.into(),
+            border_width: 1.0,
+            border_color: BG_PURE_BLACK,
+        },
+    }
+}
+
+pub fn amoled_text_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let border_c = match status {
+        text_input::Status::Focused => TEXT_PRIMARY,
+        text_input::Status::Hovered => BORDER_STRONG,
+        _ => BORDER_SUBTLE,
+    };
+    text_input::Style {
+        background: BG_SURFACE.into(),
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        icon: TEXT_MUTED,
+        placeholder: TEXT_MUTED,
+        value: TEXT_PRIMARY,
+        selection: Color::from_rgb(0.25, 0.25, 0.25),
+    }
+}
+
+pub fn amoled_checkbox(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let (bg, icon_c, border_c) = match status {
+        checkbox::Status::Active { is_checked: true }
+        | checkbox::Status::Hovered { is_checked: true } => {
+            (TEXT_PRIMARY, BG_PURE_BLACK, TEXT_PRIMARY)
+        }
+        checkbox::Status::Hovered { is_checked: false } => {
+            (BG_ELEVATED, TEXT_PRIMARY, BORDER_STRONG)
+        }
+        _ => (BG_SURFACE, TEXT_PRIMARY, BORDER_SUBTLE),
+    };
+    checkbox::Style {
+        background: bg.into(),
+        icon_color: icon_c,
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+    }
+}
+
+pub fn amoled_pick_list(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let border_c = match status {
+        pick_list::Status::Hovered | pick_list::Status::Opened => BORDER_STRONG,
+        pick_list::Status::Active => BORDER_SUBTLE,
+    };
+    pick_list::Style {
+        text_color: TEXT_PRIMARY,
+        placeholder_color: TEXT_MUTED,
+        handle_color: TEXT_PRIMARY,
+        background: BG_SURFACE.into(),
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
     }
 }
 

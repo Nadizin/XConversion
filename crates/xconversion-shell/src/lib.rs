@@ -177,25 +177,34 @@ mod win_shell {
 
         fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
             let cfg = load_config();
-            let mut items: Vec<IExplorerCommand> = cfg
-                .presets
-                .into_iter()
-                .filter(|p| p.enabled)
-                .map(|p| {
-                    PresetExplorerCommand::new(
-                        p.id,
-                        p.name,
-                        p.input_extensions,
-                        false,
-                    )
-                    .into()
-                })
-                .collect();
+            let mut items: Vec<IExplorerCommand> = Vec::new();
+            let mut folders: Vec<(String, Vec<IExplorerCommand>)> = Vec::new();
+
+            for p in cfg.presets.into_iter().filter(|p| p.enabled) {
+                if p.folder_path.is_empty() {
+                    items.push(
+                        PresetExplorerCommand::new(p.id, p.name, p.input_extensions, false).into(),
+                    );
+                } else {
+                    let folder_name = p.folder_path[0].clone();
+                    let child: IExplorerCommand =
+                        PresetExplorerCommand::new(p.id, p.name, p.input_extensions, false).into();
+                    if let Some((_, list)) = folders.iter_mut().find(|(n, _)| n == &folder_name) {
+                        list.push(child);
+                    } else {
+                        folders.push((folder_name, vec![child]));
+                    }
+                }
+            }
+
+            for (folder_name, children) in folders {
+                items.push(FolderExplorerCommand::new(folder_name, children).into());
+            }
 
             items.push(
                 PresetExplorerCommand::new(
                     "__settings__".into(),
-                    "Configuracoes...".into(),
+                    "Configure presets...".into(),
                     Vec::new(),
                     true,
                 )
@@ -203,6 +212,80 @@ mod win_shell {
             );
 
             Ok(PresetEnumerator::new(items).into())
+        }
+    }
+
+    // =========================================================================
+    // Nested Folder Submenu ("Scale 75%", "Scale 720p", "Rotate left", etc.)
+    // =========================================================================
+    #[implement(IExplorerCommand)]
+    struct FolderExplorerCommand {
+        title: String,
+        children: Vec<IExplorerCommand>,
+    }
+
+    impl FolderExplorerCommand {
+        fn new(title: String, children: Vec<IExplorerCommand>) -> Self {
+            OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
+            Self { title, children }
+        }
+    }
+
+    impl Drop for FolderExplorerCommand {
+        fn drop(&mut self) {
+            OBJECT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl IExplorerCommand_Impl for FolderExplorerCommand_Impl {
+        fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+            alloc_co_task_pwstr(&self.title)
+        }
+
+        fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+            alloc_co_task_pwstr("imageres.dll,-3")
+        }
+
+        fn GetToolTip(
+            &self,
+            _psiitemarray: Option<&IShellItemArray>,
+        ) -> windows::core::Result<PWSTR> {
+            alloc_co_task_pwstr(&self.title)
+        }
+
+        fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
+            Ok(GUID::zeroed())
+        }
+
+        fn GetState(
+            &self,
+            psiitemarray: Option<&IShellItemArray>,
+            foktobeslow: windows::Win32::Foundation::BOOL,
+        ) -> windows::core::Result<u32> {
+            for child in &self.children {
+                if let Ok(state) = unsafe { child.GetState(psiitemarray, foktobeslow) } {
+                    if state != (ECS_HIDDEN.0 as u32) {
+                        return Ok(ECS_ENABLED.0 as u32);
+                    }
+                }
+            }
+            Ok(ECS_HIDDEN.0 as u32)
+        }
+
+        fn Invoke(
+            &self,
+            _psiitemarray: Option<&IShellItemArray>,
+            _pbc: Option<&IBindCtx>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn GetFlags(&self) -> windows::core::Result<u32> {
+            Ok(ECF_HASSUBCOMMANDS.0 as u32)
+        }
+
+        fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
+            Ok(PresetEnumerator::new(self.children.clone()).into())
         }
     }
 
@@ -246,7 +329,11 @@ mod win_shell {
         }
 
         fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-            Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+            if self.is_settings {
+                alloc_co_task_pwstr("imageres.dll,-114")
+            } else {
+                Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+            }
         }
 
         fn GetToolTip(

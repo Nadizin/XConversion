@@ -70,11 +70,11 @@ async fn main() -> Result<()> {
             for p in &config.presets {
                 let status = if p.enabled { "ON " } else { "OFF" };
                 println!(
-                    "  [{status}] {:<15} | {:<24} | .{} | {} | {} (remux={})",
+                    "  [{status}] {:<18} | {:<32} | .{} | {}% | {} (remux={})",
                     p.id,
-                    p.name,
+                    p.display_sidebar_name(),
                     p.output_extension,
-                    p.quality.label(),
+                    p.quality_percent,
                     p.resolution_label(),
                     p.allow_remux
                 );
@@ -161,31 +161,6 @@ async fn main() -> Result<()> {
                 validate_input_file(f)?;
             }
 
-            let (ff, fp, sig) = engine
-                .ensure_ffmpeg(config.prefer_managed_ffmpeg, |prog| {
-                    if prog.total_bytes.is_some() {
-                        eprint!(
-                            "\r[Engine] {} {:.1}% ({}/s)   ",
-                            prog.stage,
-                            prog.fraction() * 100.0,
-                            format_bytes(prog.speed_bps)
-                        );
-                    } else {
-                        eprint!("\r[Engine] {}   ", prog.stage);
-                    }
-                })
-                .await?;
-            eprintln!();
-
-            let gpu = match GpuCapabilities::load_cached(&paths, &sig) {
-                Some(c) => c,
-                None => {
-                    let c = GpuCapabilities::probe(&ff, &sig).await;
-                    let _ = c.save_cache(&paths);
-                    c
-                }
-            };
-
             let jobs: Vec<ConversionJob> = files
                 .into_iter()
                 .enumerate()
@@ -195,6 +170,36 @@ async fn main() -> Result<()> {
                     preset: preset_cfg.clone(),
                 })
                 .collect();
+
+            let (ff, fp, gpu) = if ConversionManager::needs_ffmpeg(&jobs) {
+                let (ff, fp, sig) = engine
+                    .ensure_ffmpeg(config.prefer_managed_ffmpeg, |prog| {
+                        if prog.total_bytes.is_some() {
+                            eprint!(
+                                "\r[Engine] {} {:.1}% ({}/s)   ",
+                                prog.stage,
+                                prog.fraction() * 100.0,
+                                format_bytes(prog.speed_bps)
+                            );
+                        } else {
+                            eprint!("\r[Engine] {}   ", prog.stage);
+                        }
+                    })
+                    .await?;
+                eprintln!();
+
+                let gpu = match GpuCapabilities::load_cached(&paths, &sig) {
+                    Some(c) => c,
+                    None => {
+                        let c = GpuCapabilities::probe(&ff, &sig).await;
+                        let _ = c.save_cache(&paths);
+                        c
+                    }
+                };
+                (Some(ff), Some(fp), Some(gpu))
+            } else {
+                (None, None, None)
+            };
 
             let manager = ConversionManager::new(ff, fp, gpu, config);
             let (tx, mut rx) = mpsc::unbounded_channel();

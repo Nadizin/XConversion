@@ -4,20 +4,23 @@ mod theme;
 
 use clap::{Parser, Subcommand};
 use iced::widget::{
-    button, column, container, horizontal_rule, pick_list, progress_bar, row, scrollable, text,
-    toggler, Space,
+    button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row,
+    scrollable, slider, text, text_input, toggler, Space,
 };
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-use xconversion_core::converter::{format_bytes, format_duration, validate_input_file};
+use xconversion_core::converter::{
+    format_bytes, format_duration, render_template_base, validate_input_file,
+};
 use xconversion_core::{
-    AppConfig, AppPaths, ConversionBackend, ConversionEvent, ConversionJob, ConversionManager,
-    DownloadProgress, EngineManager, EngineStatus, GpuCapabilities, IntegrationStatus,
-    OsIntegration, ProgressMetrics, VideoCodec,
+    all_known_input_groups, AppConfig, AppPaths, ConversionBackend, ConversionEvent,
+    ConversionJob, ConversionManager, DownloadProgress, EncodingSpeed, EngineKind, EngineManager,
+    EngineStatus, GpuCapabilities, IntegrationStatus, OsIntegration, OutputFormat,
+    PostConversionAction, Preset, ProgressMetrics, Rotation,
 };
 
 #[derive(Parser, Debug, Clone)]
@@ -48,10 +51,9 @@ enum AppMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DashTab {
-    Convert,
-    Presets,
-    Engines,
-    System,
+    ConversionPresets,
+    Converter,
+    Application,
 }
 
 #[derive(Debug, Clone)]
@@ -99,7 +101,8 @@ enum Message {
     Tick,
     FileDropped(PathBuf),
     SwitchTab(DashTab),
-    SelectPresetName(String),
+    // Quick converter tab
+    SelectQuickPreset(String),
     PickFiles,
     FilesPicked(Vec<PathBuf>),
     ClearPendingFiles,
@@ -108,16 +111,35 @@ enum Message {
     KeepOpen,
     OpenOutputFolder(PathBuf),
     CloseApp,
-    // Config actions
+    // 3-Column Presets Editor
+    SelectPresetIndex(usize),
+    NewPreset,
+    DuplicatePreset,
+    MovePresetUp,
+    MovePresetDown,
+    DeletePreset,
+    EditPresetName(String),
+    EditPresetFolder(String),
+    TogglePresetEnabled(bool),
+    ChangeOutputFormat(OutputFormat),
+    ChangeQuality(u8),
+    ChangeEncodingSpeed(EncodingSpeed),
+    ChangeScalePercent(u16),
+    SetMaxHeight(Option<u32>),
+    SetRotation(Rotation),
+    TogglePresetRemux(bool),
+    TogglePresetAudio(bool),
+    ChangeAudioBitrate(u32),
+    EditFilenameTemplate(String),
+    ChangePostAction(PostConversionAction),
+    ToggleInputExtension(String, bool),
+    ToggleInputGroup(String, bool),
+    ResetPresets,
+    SavePresets,
+    // Application tab
     TogglePreferGpu(bool),
     ToggleAutoClose(bool),
     ToggleOverwrite(bool),
-    TogglePresetEnabled(String, bool),
-    CyclePresetQuality(String),
-    CyclePresetResolution(String),
-    TogglePresetRemux(String, bool),
-    ResetPresets,
-    // Engine & System actions
     DownloadOrUpdateEngine,
     ReprobeGpu,
     RemoveEngine,
@@ -130,6 +152,8 @@ struct XConversionApp {
     tab: DashTab,
     paths: AppPaths,
     config: AppConfig,
+    selected_preset_idx: usize,
+    presets_dirty: bool,
     // Async worker communication
     rx: Arc<Mutex<mpsc::UnboundedReceiver<WorkerSignal>>>,
     tx: mpsc::UnboundedSender<WorkerSignal>,
@@ -141,9 +165,10 @@ struct XConversionApp {
     auto_close_ticks: Option<u32>,
     keep_open: bool,
     banner: Option<String>,
-    // Dashboard state
+    // Quick converter state
     pending_files: Vec<PathBuf>,
-    selected_preset_id: String,
+    quick_preset_id: String,
+    // Application tab state
     engine_status: Option<EngineStatus>,
     gpu_caps: Option<GpuCapabilities>,
     integration_status: IntegrationStatus,
@@ -161,20 +186,23 @@ impl XConversionApp {
             .iter()
             .find(|p| p.enabled)
             .map(|p| p.id.clone())
-            .unwrap_or_else(|| "mp4-h264".into());
+            .unwrap_or_else(|| "to-mp4".into());
 
-        let (mode, auto_start) = match args.command {
+        let (mode, tab, auto_start) = match args.command {
             Some(UiCommand::Convert { preset, files }) => {
-                (AppMode::PopupConvert, Some((preset, files)))
+                (AppMode::PopupConvert, DashTab::Converter, Some((preset, files)))
             }
-            _ => (AppMode::Dashboard, None),
+            Some(UiCommand::Settings) => (AppMode::Dashboard, DashTab::ConversionPresets, None),
+            None => (AppMode::Dashboard, DashTab::ConversionPresets, None),
         };
 
         let mut app = Self {
             mode,
-            tab: DashTab::Convert,
+            tab,
             paths,
             config,
+            selected_preset_idx: 0,
+            presets_dirty: false,
             rx: Arc::new(Mutex::new(rx)),
             tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -185,7 +213,7 @@ impl XConversionApp {
             keep_open: false,
             banner: None,
             pending_files: Vec::new(),
-            selected_preset_id: first_preset_id,
+            quick_preset_id: first_preset_id,
             engine_status: None,
             gpu_caps: None,
             integration_status,
@@ -203,7 +231,7 @@ impl XConversionApp {
     fn title(&self) -> String {
         match self.mode {
             AppMode::PopupConvert => "XConversion".into(),
-            AppMode::Dashboard => "XConversion — Conversor Universal".into(),
+            AppMode::Dashboard => "XConversion — Settings & Converter".into(),
         }
     }
 
@@ -213,8 +241,6 @@ impl XConversionApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::new();
-
-        // Poll async events smoothly at ~25 FPS while busy or counting down; 4 FPS idle to catch status refreshes
         let interval = if self.is_busy || self.auto_close_ticks.is_some() {
             std::time::Duration::from_millis(40)
         } else {
@@ -297,52 +323,57 @@ impl XConversionApp {
         let tx = self.tx.clone();
         let cancel = Arc::clone(&self.cancel_flag);
 
+        let jobs: Vec<ConversionJob> = valid_files
+            .into_iter()
+            .enumerate()
+            .map(|(id, input)| ConversionJob {
+                id,
+                input,
+                preset: preset.clone(),
+            })
+            .collect();
+
         tokio::spawn(async move {
-            let engine = EngineManager::new(paths.clone());
-            let tx_dl = tx.clone();
-            let ensured = engine
-                .ensure_ffmpeg(config.prefer_managed_ffmpeg, move |prog| {
-                    let _ = tx_dl.send(WorkerSignal::EngineDownload(prog));
-                })
-                .await;
+            let (ff, fp, gpu) = if ConversionManager::needs_ffmpeg(&jobs) {
+                let engine = EngineManager::new(paths.clone());
+                let tx_dl = tx.clone();
+                let ensured = engine
+                    .ensure_ffmpeg(config.prefer_managed_ffmpeg, move |prog| {
+                        let _ = tx_dl.send(WorkerSignal::EngineDownload(prog));
+                    })
+                    .await;
 
-            let (ff, fp, sig) = match ensured {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = tx.send(WorkerSignal::EngineError(format!(
-                        "Falha ao preparar FFmpeg: {e}"
-                    )));
-                    let _ = tx.send(WorkerSignal::BatchFinished);
-                    return;
-                }
+                let (ff, fp, sig) = match ensured {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx.send(WorkerSignal::EngineError(format!(
+                            "Falha ao preparar FFmpeg: {e}"
+                        )));
+                        let _ = tx.send(WorkerSignal::BatchFinished);
+                        return;
+                    }
+                };
+
+                let gpu = match GpuCapabilities::load_cached(&paths, &sig) {
+                    Some(c) => c,
+                    None => {
+                        let _ = tx.send(WorkerSignal::EngineDownload(DownloadProgress {
+                            stage: "Detectando aceleracao de hardware da GPU...".into(),
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            speed_bps: 0,
+                        }));
+                        let c = GpuCapabilities::probe(&ff, &sig).await;
+                        let _ = c.save_cache(&paths);
+                        c
+                    }
+                };
+
+                let _ = tx.send(WorkerSignal::EngineReady { gpu: gpu.clone() });
+                (Some(ff), Some(fp), Some(gpu))
+            } else {
+                (None, None, None)
             };
-
-            let gpu = match GpuCapabilities::load_cached(&paths, &sig) {
-                Some(c) => c,
-                None => {
-                    let _ = tx.send(WorkerSignal::EngineDownload(DownloadProgress {
-                        stage: "Detectando aceleracao de hardware da GPU...".into(),
-                        downloaded_bytes: 0,
-                        total_bytes: None,
-                        speed_bps: 0,
-                    }));
-                    let c = GpuCapabilities::probe(&ff, &sig).await;
-                    let _ = c.save_cache(&paths);
-                    c
-                }
-            };
-
-            let _ = tx.send(WorkerSignal::EngineReady { gpu: gpu.clone() });
-
-            let jobs: Vec<ConversionJob> = valid_files
-                .into_iter()
-                .enumerate()
-                .map(|(id, input)| ConversionJob {
-                    id,
-                    input,
-                    preset: preset.clone(),
-                })
-                .collect();
 
             let manager = ConversionManager::new(ff, fp, gpu, config);
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -359,10 +390,13 @@ impl XConversionApp {
         });
     }
 
+    fn selected_preset_mut(&mut self) -> Option<&mut Preset> {
+        self.config.presets.get_mut(self.selected_preset_idx)
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
-                // Drain pending signals from async worker
                 let mut drained = Vec::new();
                 if let Ok(mut rx) = self.rx.lock() {
                     while let Ok(sig) = rx.try_recv() {
@@ -373,7 +407,6 @@ impl XConversionApp {
                     self.apply_signal(sig);
                 }
 
-                // Auto-close countdown in popup mode
                 if let Some(rem) = self.auto_close_ticks {
                     if self.keep_open {
                         self.auto_close_ticks = None;
@@ -387,17 +420,23 @@ impl XConversionApp {
             Message::FileDropped(path) => {
                 if path.is_file() && !self.pending_files.contains(&path) {
                     self.pending_files.push(path);
+                    self.tab = DashTab::Converter;
                 }
             }
             Message::SwitchTab(tab) => {
                 self.tab = tab;
-                if matches!(tab, DashTab::Engines | DashTab::System) {
+                if tab == DashTab::Application {
                     self.spawn_refresh_status(false);
                 }
             }
-            Message::SelectPresetName(name) => {
-                if let Some(p) = self.config.presets.iter().find(|p| p.name == name) {
-                    self.selected_preset_id = p.id.clone();
+            Message::SelectQuickPreset(label) => {
+                if let Some(p) = self
+                    .config
+                    .presets
+                    .iter()
+                    .find(|p| p.display_sidebar_name() == label)
+                {
+                    self.quick_preset_id = p.id.clone();
                 }
             }
             Message::PickFiles => {
@@ -423,10 +462,11 @@ impl XConversionApp {
             }
             Message::ClearPendingFiles => {
                 self.pending_files.clear();
+                self.jobs.clear();
             }
             Message::StartDashboardConversion => {
                 let files = self.pending_files.clone();
-                let preset = self.selected_preset_id.clone();
+                let preset = self.quick_preset_id.clone();
                 self.launch_conversion(preset, files);
             }
             Message::CancelConversion => {
@@ -444,6 +484,261 @@ impl XConversionApp {
             Message::CloseApp => {
                 return iced::exit();
             }
+
+            // === 3-Column Presets Editor ===
+            Message::SelectPresetIndex(idx) => {
+                if idx < self.config.presets.len() {
+                    self.selected_preset_idx = idx;
+                }
+            }
+            Message::NewPreset => {
+                let n = self.config.presets.len() + 1;
+                let mut preset = Preset {
+                    id: format!("custom-{n}"),
+                    name: format!("Custom Preset {n}"),
+                    folder_path: Vec::new(),
+                    category: "Video".into(),
+                    engine: EngineKind::Ffmpeg,
+                    enabled: true,
+                    input_extensions: vec!["mp4".into(), "mkv".into(), "mov".into(), "avi".into()],
+                    output_extension: "mp4".into(),
+                    output_format: OutputFormat::Mp4,
+                    video_codec: xconversion_core::VideoCodec::H264,
+                    audio_enabled: true,
+                    audio_codec: xconversion_core::AudioCodec::Aac,
+                    quality_percent: 75,
+                    encoding_speed: EncodingSpeed::Medium,
+                    scale_percent: 100,
+                    rotation: Rotation::None,
+                    allow_remux: false,
+                    audio_bitrate_kbps: Some(192),
+                    target_fps: None,
+                    max_width: None,
+                    max_height: None,
+                    filename_template: "(p)(f)_custom".into(),
+                    post_action: PostConversionAction::None,
+                    output_suffix: None,
+                };
+                preset.sync_from_output_format(OutputFormat::Mp4);
+                self.config.presets.push(preset);
+                self.selected_preset_idx = self.config.presets.len() - 1;
+                self.presets_dirty = true;
+            }
+            Message::DuplicatePreset => {
+                if let Some(curr) = self.config.presets.get(self.selected_preset_idx).cloned() {
+                    let mut copy = curr;
+                    let n = self.config.presets.len() + 1;
+                    copy.id = format!("{}-copy-{n}", copy.id);
+                    copy.name = format!("{} (Copy)", copy.name);
+                    let insert_at = self.selected_preset_idx + 1;
+                    self.config.presets.insert(insert_at, copy);
+                    self.selected_preset_idx = insert_at;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::MovePresetUp => {
+                if self.selected_preset_idx > 0
+                    && self.selected_preset_idx < self.config.presets.len()
+                {
+                    self.config
+                        .presets
+                        .swap(self.selected_preset_idx, self.selected_preset_idx - 1);
+                    self.selected_preset_idx -= 1;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::MovePresetDown => {
+                if self.selected_preset_idx + 1 < self.config.presets.len() {
+                    self.config
+                        .presets
+                        .swap(self.selected_preset_idx, self.selected_preset_idx + 1);
+                    self.selected_preset_idx += 1;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::DeletePreset => {
+                if self.config.presets.len() > 1
+                    && self.selected_preset_idx < self.config.presets.len()
+                {
+                    self.config.presets.remove(self.selected_preset_idx);
+                    if self.selected_preset_idx >= self.config.presets.len() {
+                        self.selected_preset_idx = self.config.presets.len() - 1;
+                    }
+                    self.presets_dirty = true;
+                }
+            }
+            Message::EditPresetName(val) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.name = val;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::EditPresetFolder(val) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    let trimmed = val.trim();
+                    p.folder_path = if trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        trimmed
+                            .split('/')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    };
+                    self.presets_dirty = true;
+                }
+            }
+            Message::TogglePresetEnabled(val) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.enabled = val;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::ChangeOutputFormat(fmt) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.sync_from_output_format(fmt);
+                    self.presets_dirty = true;
+                }
+            }
+            Message::ChangeQuality(q) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.quality_percent = q;
+                    if q < 70 {
+                        p.allow_remux = false;
+                    }
+                    self.presets_dirty = true;
+                }
+            }
+            Message::ChangeEncodingSpeed(speed) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.encoding_speed = speed;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::ChangeScalePercent(pct) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.scale_percent = pct;
+                    p.max_height = None;
+                    if pct < 100 {
+                        p.allow_remux = false;
+                    }
+                    self.presets_dirty = true;
+                }
+            }
+            Message::SetMaxHeight(h) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.max_height = h;
+                    if h.is_some() {
+                        p.scale_percent = 100;
+                        p.allow_remux = false;
+                    }
+                    self.presets_dirty = true;
+                }
+            }
+            Message::SetRotation(rot) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.rotation = rot;
+                    if rot != Rotation::None {
+                        p.allow_remux = false;
+                    }
+                    self.presets_dirty = true;
+                }
+            }
+            Message::TogglePresetRemux(val) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.allow_remux = val;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::TogglePresetAudio(val) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.audio_enabled = val;
+                    if !val {
+                        p.allow_remux = false;
+                    }
+                    self.presets_dirty = true;
+                }
+            }
+            Message::ChangeAudioBitrate(kbps) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.audio_bitrate_kbps = Some(kbps);
+                    self.presets_dirty = true;
+                }
+            }
+            Message::EditFilenameTemplate(tpl) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.filename_template = tpl;
+                    p.output_suffix = None;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::ChangePostAction(act) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    p.post_action = act;
+                    self.presets_dirty = true;
+                }
+            }
+            Message::ToggleInputExtension(ext, checked) => {
+                if let Some(p) = self.selected_preset_mut() {
+                    if checked {
+                        if !p.input_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
+                            p.input_extensions.push(ext);
+                        }
+                    } else {
+                        p.input_extensions.retain(|e| !e.eq_ignore_ascii_case(&ext));
+                    }
+                    self.presets_dirty = true;
+                }
+            }
+            Message::ToggleInputGroup(group_name, checked) => {
+                let groups = all_known_input_groups();
+                if let Some((_, exts)) = groups.into_iter().find(|(g, _)| *g == group_name) {
+                    if let Some(p) = self.selected_preset_mut() {
+                        for &ext in exts {
+                            if checked {
+                                if !p.input_extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                                    p.input_extensions.push(ext.to_string());
+                                }
+                            } else {
+                                p.input_extensions.retain(|e| !e.eq_ignore_ascii_case(ext));
+                            }
+                        }
+                        self.presets_dirty = true;
+                    }
+                }
+            }
+            Message::ResetPresets => {
+                self.config.reset_presets();
+                self.selected_preset_idx = 0;
+                self.presets_dirty = true;
+                self.banner = Some(
+                    "Presets restaurados ao padrao FileConverter (Video + Audio + Imagem). Clique em Save para aplicar no menu."
+                        .into(),
+                );
+            }
+            Message::SavePresets => {
+                if let Err(e) = self.config.save(&self.paths) {
+                    self.banner = Some(format!("Erro ao salvar config: {e}"));
+                    return Task::none();
+                }
+                self.presets_dirty = false;
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xconversion"));
+                match OsIntegration::install(&exe, &self.config) {
+                    Ok(_) => {
+                        self.integration_status = OsIntegration::status();
+                        self.banner = Some(
+                            "Presets salvos e submenu do botao direito atualizado!".into(),
+                        );
+                    }
+                    Err(e) => {
+                        self.banner = Some(format!(
+                            "Presets salvos, mas falha ao atualizar menu: {e}"
+                        ));
+                    }
+                }
+            }
+
+            // === Application Tab ===
             Message::TogglePreferGpu(val) => {
                 self.config.prefer_gpu = val;
                 let _ = self.config.save(&self.paths);
@@ -455,46 +750,6 @@ impl XConversionApp {
             Message::ToggleOverwrite(val) => {
                 self.config.overwrite_existing = val;
                 let _ = self.config.save(&self.paths);
-            }
-            Message::TogglePresetEnabled(id, val) => {
-                if let Some(p) = self.config.presets.iter_mut().find(|p| p.id == id) {
-                    p.enabled = val;
-                }
-                let _ = self.config.save(&self.paths);
-            }
-            Message::CyclePresetQuality(id) => {
-                if let Some(p) = self.config.presets.iter_mut().find(|p| p.id == id) {
-                    p.quality = p.quality.next();
-                }
-                let _ = self.config.save(&self.paths);
-            }
-            Message::CyclePresetResolution(id) => {
-                if let Some(p) = self.config.presets.iter_mut().find(|p| p.id == id) {
-                    p.max_height = match p.max_height {
-                        None => Some(1080),
-                        Some(1080) => Some(720),
-                        Some(720) => Some(480),
-                        Some(_) => None,
-                    };
-                    if p.max_height.is_some() {
-                        p.allow_remux = false;
-                    }
-                }
-                let _ = self.config.save(&self.paths);
-            }
-            Message::TogglePresetRemux(id, val) => {
-                if let Some(p) = self.config.presets.iter_mut().find(|p| p.id == id) {
-                    p.allow_remux = val;
-                }
-                let _ = self.config.save(&self.paths);
-            }
-            Message::ResetPresets => {
-                self.config.reset_presets();
-                let _ = self.config.save(&self.paths);
-                self.banner = Some(
-                    "Presets padrao restaurados (H.264 compativel, Comprimido, Baixa Qualidade, 720p, 480p)."
-                        .into(),
-                );
             }
             Message::DownloadOrUpdateEngine => {
                 if self.is_busy {
@@ -690,7 +945,7 @@ impl XConversionApp {
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(18)
+            .padding(16)
             .style(theme::root_container)
             .into()
     }
@@ -700,7 +955,7 @@ impl XConversionApp {
             .gpu_caps
             .as_ref()
             .and_then(|g| g.gpu_name.clone())
-            .unwrap_or_else(|| "Motor Universal".into());
+            .unwrap_or_else(|| "Motor Local".into());
 
         let header = row![
             text("XCONVERSION").size(16).color(theme::TEXT_PRIMARY),
@@ -734,7 +989,7 @@ impl XConversionApp {
 
         let footer = if self.is_busy {
             row![
-                text("Processando em hardware local...")
+                text("Convertendo localmente...")
                     .size(12)
                     .color(theme::TEXT_MUTED),
                 Space::with_width(Length::Fill),
@@ -790,44 +1045,40 @@ impl XConversionApp {
                     .clone()
                     .unwrap_or_else(|| g.primary_vendor.label().to_string())
             })
-            .unwrap_or_else(|| "Verificando GPU...".into());
+            .unwrap_or_else(|| "0 MB Background".into());
 
         let header = row![
             column![
-                text("XCONVERSION").size(20).color(theme::TEXT_PRIMARY),
-                text("Conversor universal • 0 MB em segundo plano")
-                    .size(12)
+                text("XCONVERSION").size(18).color(theme::TEXT_PRIMARY),
+                text("Conversor Universal • Video, Audio & Imagem")
+                    .size(11)
                     .color(theme::TEXT_MUTED),
             ]
-            .spacing(2),
+            .spacing(1),
             Space::with_width(Length::Fill),
             container(text(gpu_label).size(11).color(theme::TEXT_PRIMARY))
-                .padding([5, 12])
+                .padding([4, 12])
                 .style(theme::pill_style(theme::BORDER_STRONG, theme::TEXT_PRIMARY)),
         ]
         .align_y(Alignment::Center);
 
         let tabs = row![
-            button(text("Converter").size(13))
-                .padding([7, 16])
-                .style(theme::tab_button(self.tab == DashTab::Convert))
-                .on_press(Message::SwitchTab(DashTab::Convert)),
-            button(text("Presets").size(13))
-                .padding([7, 16])
-                .style(theme::tab_button(self.tab == DashTab::Presets))
-                .on_press(Message::SwitchTab(DashTab::Presets)),
-            button(text("GPU & Motores").size(13))
-                .padding([7, 16])
-                .style(theme::tab_button(self.tab == DashTab::Engines))
-                .on_press(Message::SwitchTab(DashTab::Engines)),
-            button(text("Menu Direito").size(13))
-                .padding([7, 16])
-                .style(theme::tab_button(self.tab == DashTab::System))
-                .on_press(Message::SwitchTab(DashTab::System)),
+            button(text("Conversion Presets").size(12))
+                .padding([6, 14])
+                .style(theme::tab_button(self.tab == DashTab::ConversionPresets))
+                .on_press(Message::SwitchTab(DashTab::ConversionPresets)),
+            button(text("Converter").size(12))
+                .padding([6, 14])
+                .style(theme::tab_button(self.tab == DashTab::Converter))
+                .on_press(Message::SwitchTab(DashTab::Converter)),
+            button(text("Application").size(12))
+                .padding([6, 14])
+                .style(theme::tab_button(self.tab == DashTab::Application))
+                .on_press(Message::SwitchTab(DashTab::Application)),
         ]
         .spacing(8);
 
-        let mut root = column![header, tabs, horizontal_rule(1)].spacing(14);
+        let mut root = column![header, tabs, horizontal_rule(1)].spacing(10);
 
         if let Some(ref dl) = self.download_progress {
             root = root.push(self.view_download_card(dl));
@@ -836,20 +1087,432 @@ impl XConversionApp {
         if let Some(ref msg) = self.banner {
             root = root.push(
                 container(text(msg).size(12).color(theme::TEXT_PRIMARY))
-                    .padding(10)
+                    .padding([8, 12])
                     .width(Length::Fill)
                     .style(theme::card_style),
             );
         }
 
         let page: Element<'_, Message> = match self.tab {
-            DashTab::Convert => self.view_tab_convert(),
-            DashTab::Presets => self.view_tab_presets(),
-            DashTab::Engines => self.view_tab_engines(),
-            DashTab::System => self.view_tab_system(),
+            DashTab::ConversionPresets => self.view_tab_presets_3col(),
+            DashTab::Converter => self.view_tab_convert(),
+            DashTab::Application => self.view_tab_application(),
         };
 
         root.push(page).into()
+    }
+
+    /// Exact File Converter 3-column Settings layout in pure AMOLED Black & White:
+    /// [ Left: Preset List ] | [ Center: Output Format + Quality/Scale/Rotate/Audio/Template ] | [ Right: Input Formats ]
+    fn view_tab_presets_3col(&self) -> Element<'_, Message> {
+        // === LEFT COLUMN: Preset list + management buttons ===
+        let mut list_col = column![].spacing(3);
+        for (idx, p) in self.config.presets.iter().enumerate() {
+            let selected = idx == self.selected_preset_idx;
+            let prefix = if p.enabled { "" } else { "[OFF] " };
+            let label = format!("{prefix}{}", p.display_sidebar_name());
+            list_col = list_col.push(
+                button(text(label).size(12))
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(theme::sidebar_item_button(selected, p.enabled))
+                    .on_press(Message::SelectPresetIndex(idx)),
+            );
+        }
+
+        let sidebar_actions = row![
+            button(text("+ Novo").size(11))
+                .padding([4, 8])
+                .style(theme::ghost_button)
+                .on_press(Message::NewPreset),
+            button(text("Dup").size(11))
+                .padding([4, 8])
+                .style(theme::ghost_button)
+                .on_press(Message::DuplicatePreset),
+            button(text("↑").size(11))
+                .padding([4, 7])
+                .style(theme::ghost_button)
+                .on_press(Message::MovePresetUp),
+            button(text("↓").size(11))
+                .padding([4, 7])
+                .style(theme::ghost_button)
+                .on_press(Message::MovePresetDown),
+            button(text("Del").size(11))
+                .padding([4, 8])
+                .style(theme::danger_button)
+                .on_press(Message::DeletePreset),
+        ]
+        .spacing(4);
+
+        let left_col = container(
+            column![
+                scrollable(list_col).height(Length::Fill),
+                horizontal_rule(1),
+                sidebar_actions,
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fixed(230.0))
+        .height(Length::Fill)
+        .padding(10)
+        .style(theme::card_style);
+
+        let Some(p) = self.config.presets.get(self.selected_preset_idx) else {
+            return left_col.into();
+        };
+
+        // === CENTER COLUMN: Preset Editor ===
+        let folder_str = p.folder_path.join(" / ");
+        let name_row = row![
+            column![
+                text("Preset Name").size(11).color(theme::TEXT_MUTED),
+                text_input("To Mp4", &p.name)
+                    .size(13)
+                    .padding(7)
+                    .style(theme::amoled_text_input)
+                    .on_input(Message::EditPresetName),
+            ]
+            .spacing(4)
+            .width(Length::FillPortion(3)),
+            column![
+                text("Submenu Folder").size(11).color(theme::TEXT_MUTED),
+                text_input("Raiz (ex: Scale 75%)", &folder_str)
+                    .size(13)
+                    .padding(7)
+                    .style(theme::amoled_text_input)
+                    .on_input(Message::EditPresetFolder),
+            ]
+            .spacing(4)
+            .width(Length::FillPortion(2)),
+            column![
+                text("Ativo").size(11).color(theme::TEXT_MUTED),
+                toggler(p.enabled).on_toggle(Message::TogglePresetEnabled),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        ]
+        .spacing(10)
+        .align_y(Alignment::End);
+
+        let format_picker = row![
+            text("Output format").size(12).color(theme::TEXT_MUTED),
+            Space::with_width(Length::Fixed(12.0)),
+            pick_list(
+                OutputFormat::ALL,
+                Some(p.output_format),
+                Message::ChangeOutputFormat
+            )
+            .text_size(13)
+            .padding([6, 12])
+            .style(theme::amoled_pick_list),
+            Space::with_width(Length::Fill),
+            container(text(p.category.to_uppercase()).size(10).color(theme::TEXT_MUTED))
+                .padding([3, 8])
+                .style(theme::pill_style(theme::BORDER_SUBTLE, theme::TEXT_MUTED)),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut center_col = column![name_row, format_picker, horizontal_rule(1)].spacing(12);
+
+        // Video or Image visual parameters
+        if p.category == "Video" || p.category == "Image" {
+            let mut visual_sec = column![].spacing(10);
+
+            if p.output_format.supports_quality_slider() {
+                let q = p.quality_percent;
+                let hint = if p.category == "Video" {
+                    format!("{q}%  (NVENC CQ {} / CRF {})", p.nvenc_cq(), p.cpu_crf())
+                } else {
+                    format!("{q}%")
+                };
+                visual_sec = visual_sec.push(
+                    row![
+                        text("Quality").size(12).color(theme::TEXT_MUTED).width(Length::Fixed(110.0)),
+                        slider(10..=100, q, Message::ChangeQuality)
+                            .step(1u8)
+                            .style(theme::amoled_slider)
+                            .width(Length::Fill),
+                        text(hint).size(11).color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            }
+
+            if p.category == "Video" && p.output_format != OutputFormat::Gif {
+                visual_sec = visual_sec.push(
+                    row![
+                        text("Encoding speed")
+                            .size(12)
+                            .color(theme::TEXT_MUTED)
+                            .width(Length::Fixed(110.0)),
+                        pick_list(
+                            EncodingSpeed::ALL,
+                            Some(p.encoding_speed),
+                            Message::ChangeEncodingSpeed
+                        )
+                        .text_size(12)
+                        .padding([5, 10])
+                        .style(theme::amoled_pick_list),
+                        Space::with_width(Length::Fill),
+                        toggler(p.allow_remux)
+                            .label("Smart Remux (H.264)")
+                            .text_size(11)
+                            .on_toggle(Message::TogglePresetRemux),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            }
+
+            // Scale slider + quick Max Height buttons
+            visual_sec = visual_sec.push(
+                row![
+                    text("Scale")
+                        .size(12)
+                        .color(theme::TEXT_MUTED)
+                        .width(Length::Fixed(110.0)),
+                    slider(10..=100, p.scale_percent, Message::ChangeScalePercent)
+                        .step(5u16)
+                        .style(theme::amoled_slider)
+                        .width(Length::Fill),
+                    text(p.resolution_label()).size(11).color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+
+            visual_sec = visual_sec.push(
+                row![
+                    text("Max Height")
+                        .size(12)
+                        .color(theme::TEXT_MUTED)
+                        .width(Length::Fixed(110.0)),
+                    button(text("Original").size(11))
+                        .padding([4, 9])
+                        .style(theme::segment_button(p.max_height.is_none()))
+                        .on_press(Message::SetMaxHeight(None)),
+                    button(text("1080p").size(11))
+                        .padding([4, 9])
+                        .style(theme::segment_button(p.max_height == Some(1080)))
+                        .on_press(Message::SetMaxHeight(Some(1080))),
+                    button(text("720p").size(11))
+                        .padding([4, 9])
+                        .style(theme::segment_button(p.max_height == Some(720)))
+                        .on_press(Message::SetMaxHeight(Some(720))),
+                    button(text("480p").size(11))
+                        .padding([4, 9])
+                        .style(theme::segment_button(p.max_height == Some(480)))
+                        .on_press(Message::SetMaxHeight(Some(480))),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+
+            // Rotation segmented buttons
+            let mut rot_row = row![
+                text("Rotate")
+                    .size(12)
+                    .color(theme::TEXT_MUTED)
+                    .width(Length::Fixed(110.0)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            for &rot in Rotation::ALL {
+                rot_row = rot_row.push(
+                    button(text(rot.label()).size(11))
+                        .padding([4, 10])
+                        .style(theme::segment_button(p.rotation == rot))
+                        .on_press(Message::SetRotation(rot)),
+                );
+            }
+            visual_sec = visual_sec.push(rot_row);
+
+            center_col = center_col.push(
+                container(visual_sec)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(theme::card_style),
+            );
+        }
+
+        // Audio controls (for Video with audio OR Audio presets)
+        if p.category == "Audio" || (p.category == "Video" && p.output_format != OutputFormat::Gif)
+        {
+            let mut audio_sec = column![].spacing(8);
+            if p.category == "Video" {
+                audio_sec = audio_sec.push(
+                    checkbox("Audio habilitado", p.audio_enabled)
+                        .size(14)
+                        .text_size(12)
+                        .style(theme::amoled_checkbox)
+                        .on_toggle(Message::TogglePresetAudio),
+                );
+            }
+            if p.audio_enabled && p.output_format.has_lossy_audio_bitrate() {
+                let kbps = p.audio_bitrate_kbps.unwrap_or(192);
+                audio_sec = audio_sec.push(
+                    row![
+                        text("Audio Quality")
+                            .size(12)
+                            .color(theme::TEXT_MUTED)
+                            .width(Length::Fixed(110.0)),
+                        slider(64..=320, kbps, Message::ChangeAudioBitrate)
+                            .step(16u32)
+                            .style(theme::amoled_slider)
+                            .width(Length::Fill),
+                        text(format!("{kbps} kbit/s")).size(11).color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            } else if p.audio_enabled && p.category == "Audio" {
+                audio_sec = audio_sec.push(
+                    text("Lossless / PCM sem perda")
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                );
+            }
+            center_col = center_col.push(
+                container(audio_sec)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(theme::card_style),
+            );
+        }
+
+        // File name template + live preview + Post-conversion action
+        let sample_in = Path::new(r"C:\Media\Sample.mkv");
+        let rendered = render_template_base(sample_in, p);
+        let preview_out = format!("{}.{}", rendered.display(), p.output_extension);
+
+        let template_sec = container(
+            column![
+                row![
+                    text("File name template")
+                        .size(12)
+                        .color(theme::TEXT_MUTED)
+                        .width(Length::Fixed(125.0)),
+                    text_input("(p)(f)", &p.filename_template)
+                        .size(12)
+                        .padding(6)
+                        .style(theme::amoled_text_input)
+                        .on_input(Message::EditFilenameTemplate),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                text(format!("Input:  {}\nOutput: {}", sample_in.display(), preview_out))
+                    .size(11)
+                    .color(theme::TEXT_MUTED),
+                row![
+                    text("Action on succeed")
+                        .size(12)
+                        .color(theme::TEXT_MUTED)
+                        .width(Length::Fixed(125.0)),
+                    pick_list(
+                        PostConversionAction::ALL,
+                        Some(p.post_action),
+                        Message::ChangePostAction
+                    )
+                    .text_size(12)
+                    .padding([5, 10])
+                    .style(theme::amoled_pick_list),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        center_col = center_col.push(template_sec);
+
+        let middle_pane = container(scrollable(center_col).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([0, 6]);
+
+        // === RIGHT COLUMN: Input Formats Checklist ===
+        let mut inputs_col = column![
+            text("Input formats").size(12).color(theme::TEXT_PRIMARY),
+            horizontal_rule(1),
+        ]
+        .spacing(6);
+
+        for (group_name, exts) in all_known_input_groups() {
+            let all_checked = exts.iter().all(|ext| p.matches_extension(ext));
+            let g_name = group_name.to_string();
+            inputs_col = inputs_col.push(
+                checkbox(group_name, all_checked)
+                    .size(14)
+                    .text_size(12)
+                    .style(theme::amoled_checkbox)
+                    .on_toggle(move |v| Message::ToggleInputGroup(g_name.clone(), v)),
+            );
+
+            for &ext in exts {
+                let checked = p.matches_extension(ext);
+                let ext_str = ext.to_string();
+                inputs_col = inputs_col.push(
+                    row![
+                        Space::with_width(Length::Fixed(14.0)),
+                        checkbox(ext, checked)
+                            .size(13)
+                            .text_size(11)
+                            .style(theme::amoled_checkbox)
+                            .on_toggle(move |v| Message::ToggleInputExtension(ext_str.clone(), v)),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+            }
+            inputs_col = inputs_col.push(Space::with_height(Length::Fixed(4.0)));
+        }
+
+        let right_col = container(scrollable(inputs_col).height(Length::Fill))
+            .width(Length::Fixed(205.0))
+            .height(Length::Fill)
+            .padding(10)
+            .style(theme::card_style);
+
+        // === BOTTOM ACTION BAR ===
+        let dirty_text = if self.presets_dirty {
+            "Alteracoes pendentes — clique em Save para aplicar no menu de contexto"
+        } else {
+            "Tudo salvo e sincronizado com o menu de contexto"
+        };
+
+        let bottom_bar = row![
+            button(text("Restaurar Padroes").size(12))
+                .padding([7, 14])
+                .style(theme::ghost_button)
+                .on_press(Message::ResetPresets),
+            Space::with_width(Length::Fixed(10.0)),
+            text(dirty_text)
+                .size(11)
+                .color(if self.presets_dirty {
+                    theme::ACCENT_WARN
+                } else {
+                    theme::TEXT_MUTED
+                }),
+            Space::with_width(Length::Fill),
+            button(text("Save").size(13))
+                .padding([7, 24])
+                .style(theme::primary_button)
+                .on_press(Message::SavePresets),
+        ]
+        .align_y(Alignment::Center);
+
+        column![
+            row![left_col, middle_pane, right_col]
+                .spacing(10)
+                .height(Length::Fill),
+            bottom_bar,
+        ]
+        .spacing(10)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_tab_convert(&self) -> Element<'_, Message> {
@@ -858,21 +1521,22 @@ impl XConversionApp {
             .presets
             .iter()
             .filter(|p| p.enabled)
-            .map(|p| p.name.clone())
+            .map(|p| p.display_sidebar_name())
             .collect();
         let selected_name = self
             .config
-            .find_preset(&self.selected_preset_id)
-            .map(|p| p.name.clone());
+            .find_preset(&self.quick_preset_id)
+            .map(|p| p.display_sidebar_name());
 
         let picker_row = row![
             button(text("+ Selecionar arquivos").size(13))
                 .padding([8, 16])
                 .style(theme::ghost_button)
                 .on_press(Message::PickFiles),
-            pick_list(preset_names, selected_name, Message::SelectPresetName)
+            pick_list(preset_names, selected_name, Message::SelectQuickPreset)
                 .placeholder("Escolha o formato")
-                .padding(8),
+                .padding(8)
+                .style(theme::amoled_pick_list),
             Space::with_width(Length::Fill),
             if !self.pending_files.is_empty() && !self.is_busy {
                 button(text("Limpar").size(12))
@@ -910,7 +1574,9 @@ impl XConversionApp {
                 content = content.push(
                     container(
                         column![
-                            text("Arraste videos ou audios aqui").size(16).color(theme::TEXT_PRIMARY),
+                            text("Arraste videos, audios ou imagens aqui")
+                                .size(16)
+                                .color(theme::TEXT_PRIMARY),
                             text("Ou clique com o botao direito em qualquer arquivo no Windows Explorer / Linux.")
                                 .size(12)
                                 .color(theme::TEXT_MUTED),
@@ -958,84 +1624,7 @@ impl XConversionApp {
         content.height(Length::Fill).into()
     }
 
-    fn view_tab_presets(&self) -> Element<'_, Message> {
-        let header_row = row![
-            text("Ative ou personalize os formatos exibidos no menu de contexto (H.264 universal por padrao):")
-                .size(12)
-                .color(theme::TEXT_MUTED),
-            Space::with_width(Length::Fill),
-            button(text("Restaurar Padroes").size(11))
-                .padding([5, 10])
-                .style(theme::ghost_button)
-                .on_press(Message::ResetPresets),
-        ]
-        .align_y(Alignment::Center);
-
-        let mut col = column![header_row].spacing(8);
-
-        for p in &self.config.presets {
-            let id_toggle = p.id.clone();
-            let id_qual = p.id.clone();
-            let id_res = p.id.clone();
-            let id_remux = p.id.clone();
-            let is_video = p.video_codec != VideoCodec::None && p.video_codec != VideoCodec::Gif;
-
-            let mut controls = row![
-                toggler(p.enabled)
-                    .on_toggle(move |v| Message::TogglePresetEnabled(id_toggle.clone(), v)),
-                column![
-                    text(&p.name).size(14).color(theme::TEXT_PRIMARY),
-                    text(format!(
-                        "{} • .{} • Qualidade: {} • Res: {}",
-                        p.category,
-                        p.output_extension,
-                        p.quality.label(),
-                        p.resolution_label()
-                    ))
-                    .size(11)
-                    .color(theme::TEXT_MUTED),
-                ]
-                .spacing(2),
-                Space::with_width(Length::Fill),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
-
-            if is_video {
-                controls = controls.push(
-                    button(text(p.resolution_label()).size(11))
-                        .padding([4, 10])
-                        .style(theme::ghost_button)
-                        .on_press(Message::CyclePresetResolution(id_res)),
-                );
-            }
-
-            controls = controls
-                .push(
-                    button(text(p.quality.label()).size(11))
-                        .padding([4, 10])
-                        .style(theme::ghost_button)
-                        .on_press(Message::CyclePresetQuality(id_qual)),
-                )
-                .push(
-                    toggler(p.allow_remux)
-                        .label("Remux")
-                        .text_size(11)
-                        .on_toggle(move |v| Message::TogglePresetRemux(id_remux.clone(), v)),
-                );
-
-            let card = container(controls)
-                .padding([10, 14])
-                .width(Length::Fill)
-                .style(theme::card_style);
-
-            col = col.push(card);
-        }
-
-        scrollable(col).height(Length::Fill).into()
-    }
-
-    fn view_tab_engines(&self) -> Element<'_, Message> {
+    fn view_tab_application(&self) -> Element<'_, Message> {
         let ff_text = match &self.engine_status {
             Some(st) if st.installed => format!(
                 "Instalado ({})\n{}",
@@ -1047,7 +1636,8 @@ impl XConversionApp {
                 st.version_line.as_deref().unwrap_or("ffmpeg")
             ),
             Some(_) => {
-                "Nao instalado ainda — sera baixado automaticamente na primeira conversao.".into()
+                "Nao instalado ainda — imagens rodam nativas em Rust; video/audio baixa o FFmpeg automaticamente na primeira vez."
+                    .into()
             }
             None => "Verificando...".into(),
         };
@@ -1073,9 +1663,53 @@ impl XConversionApp {
             None => "Instale ou baixe o motor FFmpeg para detectar encoders de GPU.".into(),
         };
 
+        let status_color = if self.integration_status.installed {
+            theme::ACCENT_OK
+        } else {
+            theme::TEXT_MUTED
+        };
+
+        let menu_card = container(
+            column![
+                row![
+                    text("Integracao com Botao Direito").size(15),
+                    Space::with_width(Length::Fill),
+                    container(
+                        text(if self.integration_status.installed {
+                            "ATIVO"
+                        } else {
+                            "INATIVO"
+                        })
+                        .size(11)
+                    )
+                    .padding([3, 10])
+                    .style(theme::pill_style(status_color, status_color)),
+                ]
+                .align_y(Alignment::Center),
+                text(&self.integration_status.details)
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+                row![
+                    button(text("Registrar / Atualizar Menu").size(12))
+                        .padding([8, 16])
+                        .style(theme::primary_button)
+                        .on_press(Message::InstallMenu),
+                    button(text("Remover Integracao").size(12))
+                        .padding([8, 16])
+                        .style(theme::danger_button)
+                        .on_press(Message::UninstallMenu),
+                ]
+                .spacing(10),
+            ]
+            .spacing(10),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
         let engine_card = container(
             column![
-                text("Motor FFmpeg (Video & Audio)").size(15),
+                text("Motores (Rust Nativo para Imagens + FFmpeg para Video/Audio)").size(15),
                 text(ff_text).size(12).color(theme::TEXT_MUTED),
                 row![
                     button(text("Baixar / Atualizar FFmpeg").size(12))
@@ -1101,7 +1735,7 @@ impl XConversionApp {
 
         let gpu_card = container(
             column![
-                text("Aceleracao de Hardware").size(15),
+                text("Aceleracao de Hardware & Geral").size(15),
                 text(gpu_text).size(12).color(theme::TEXT_MUTED),
                 toggler(self.config.prefer_gpu)
                     .label("Usar aceleracao por GPU (NVENC / VAAPI / QSV / AMF) com fallback automatico para CPU")
@@ -1122,64 +1756,9 @@ impl XConversionApp {
         .width(Length::Fill)
         .style(theme::card_style);
 
-        scrollable(column![engine_card, gpu_card].spacing(12))
+        scrollable(column![menu_card, engine_card, gpu_card].spacing(12))
             .height(Length::Fill)
             .into()
-    }
-
-    fn view_tab_system(&self) -> Element<'_, Message> {
-        let status_color = if self.integration_status.installed {
-            theme::ACCENT_OK
-        } else {
-            theme::TEXT_MUTED
-        };
-
-        let card = container(
-            column![
-                row![
-                    text("Integracao com Botao Direito").size(15),
-                    Space::with_width(Length::Fill),
-                    container(
-                        text(if self.integration_status.installed {
-                            "ATIVO"
-                        } else {
-                            "INATIVO"
-                        })
-                        .size(11)
-                    )
-                    .padding([3, 10])
-                    .style(theme::pill_style(status_color, status_color)),
-                ]
-                .align_y(Alignment::Center),
-                text(&self.integration_status.details)
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                text(if cfg!(windows) {
-                    "Windows: registra o submenu XConversion por extensao no Registro (sem admin) + registra a DLL COM nativa (xconversion_shell.dll) para o menu moderno do Windows 11. Zero processo rodando em segundo plano."
-                } else {
-                    "Linux: instala ServiceMenus (KDE Dolphin), Scripts (GNOME Nautilus) e Actions (Nemo) direto em ~/.local/share. Zero daemon em segundo plano."
-                })
-                .size(12)
-                .color(theme::TEXT_MUTED),
-                row![
-                    button(text("Registrar / Atualizar Menu").size(12))
-                        .padding([8, 16])
-                        .style(theme::primary_button)
-                        .on_press(Message::InstallMenu),
-                    button(text("Remover Integracao").size(12))
-                        .padding([8, 16])
-                        .style(theme::danger_button)
-                        .on_press(Message::UninstallMenu),
-                ]
-                .spacing(10),
-            ]
-            .spacing(12),
-        )
-        .padding(16)
-        .width(Length::Fill)
-        .style(theme::card_style);
-
-        column![card].into()
     }
 
     fn view_download_card<'a>(&self, dl: &'a DownloadProgress) -> Element<'a, Message> {
@@ -1314,10 +1893,10 @@ fn main() -> iced::Result {
     let args = CliArgs::parse();
     let is_popup = matches!(args.command, Some(UiCommand::Convert { .. }));
 
-    let win_size = if is_popup {
-        iced::Size::new(500.0, 310.0)
+    let (win_size, min_size) = if is_popup {
+        (iced::Size::new(500.0, 320.0), iced::Size::new(420.0, 240.0))
     } else {
-        iced::Size::new(820.0, 580.0)
+        (iced::Size::new(980.0, 650.0), iced::Size::new(840.0, 560.0))
     };
 
     iced::application(XConversionApp::title, XConversionApp::update, XConversionApp::view)
@@ -1325,7 +1904,7 @@ fn main() -> iced::Result {
         .subscription(XConversionApp::subscription)
         .window(iced::window::Settings {
             size: win_size,
-            min_size: Some(iced::Size::new(420.0, 240.0)),
+            min_size: Some(min_size),
             position: iced::window::Position::Centered,
             ..Default::default()
         })

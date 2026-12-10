@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::Path;
 
 use crate::paths::AppPaths;
@@ -8,7 +9,7 @@ use crate::paths::AppPaths;
 #[serde(rename_all = "snake_case")]
 pub enum EngineKind {
     Ffmpeg,
-    /// Reserved for upcoming pure-Rust image/archive/data conversions
+    /// Pure-Rust native image/data engine (instant, zero external binary needed)
     NativeRust,
     /// Reserved for optional external tools (ImageMagick, Pandoc, LibreOffice, etc.)
     External(String),
@@ -21,6 +22,7 @@ pub enum VideoCodec {
     Hevc,
     Av1,
     Vp9,
+    Theora,
     Gif,
     None,
 }
@@ -40,96 +42,378 @@ pub enum AudioCodec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum QualityProfile {
-    /// High fidelity, larger file (CQ 17 / CRF 18)
-    High,
-    /// Balanced speed & visual quality (CQ 21 / CRF 21)
-    Balanced,
-    /// Fast encode (legacy / quick balanced, CQ 24 / CRF 24)
-    Fast,
-    /// Compressed for sharing/Discord/WhatsApp (CQ 27 / CRF 27)
-    Compressed,
-    /// Low quality / maximum size reduction (CQ 33 / CRF 32)
-    Low,
+pub enum OutputFormat {
+    Mp4,
+    Mkv,
+    Webm,
+    Ogv,
+    Avi,
+    Gif,
+    Mp3,
+    Aac,
+    Ogg,
+    Flac,
+    Wav,
+    Opus,
+    Png,
+    Jpg,
+    Webp,
+    Avif,
+    Ico,
+    Bmp,
+    Tiff,
 }
 
-impl QualityProfile {
-    pub fn nvenc_cq(self) -> u8 {
+impl OutputFormat {
+    pub const ALL: &'static [OutputFormat] = &[
+        OutputFormat::Mp4,
+        OutputFormat::Mkv,
+        OutputFormat::Webm,
+        OutputFormat::Ogv,
+        OutputFormat::Avi,
+        OutputFormat::Gif,
+        OutputFormat::Mp3,
+        OutputFormat::Aac,
+        OutputFormat::Ogg,
+        OutputFormat::Flac,
+        OutputFormat::Wav,
+        OutputFormat::Opus,
+        OutputFormat::Png,
+        OutputFormat::Jpg,
+        OutputFormat::Webp,
+        OutputFormat::Avif,
+        OutputFormat::Ico,
+        OutputFormat::Bmp,
+        OutputFormat::Tiff,
+    ];
+
+    pub fn label(self) -> &'static str {
         match self {
-            QualityProfile::High => 17,
-            QualityProfile::Balanced => 21,
-            QualityProfile::Fast => 24,
-            QualityProfile::Compressed => 27,
-            QualityProfile::Low => 33,
+            OutputFormat::Mp4 => "Mp4",
+            OutputFormat::Mkv => "Mkv",
+            OutputFormat::Webm => "Webm",
+            OutputFormat::Ogv => "Ogv",
+            OutputFormat::Avi => "Avi",
+            OutputFormat::Gif => "Gif",
+            OutputFormat::Mp3 => "Mp3",
+            OutputFormat::Aac => "Aac (M4a)",
+            OutputFormat::Ogg => "Ogg",
+            OutputFormat::Flac => "Flac",
+            OutputFormat::Wav => "Wav",
+            OutputFormat::Opus => "Opus",
+            OutputFormat::Png => "Png",
+            OutputFormat::Jpg => "Jpg",
+            OutputFormat::Webp => "Webp",
+            OutputFormat::Avif => "Avif",
+            OutputFormat::Ico => "Ico",
+            OutputFormat::Bmp => "Bmp",
+            OutputFormat::Tiff => "Tiff",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            OutputFormat::Mp4 => "mp4",
+            OutputFormat::Mkv => "mkv",
+            OutputFormat::Webm => "webm",
+            OutputFormat::Ogv => "ogv",
+            OutputFormat::Avi => "avi",
+            OutputFormat::Gif => "gif",
+            OutputFormat::Mp3 => "mp3",
+            OutputFormat::Aac => "m4a",
+            OutputFormat::Ogg => "ogg",
+            OutputFormat::Flac => "flac",
+            OutputFormat::Wav => "wav",
+            OutputFormat::Opus => "opus",
+            OutputFormat::Png => "png",
+            OutputFormat::Jpg => "jpg",
+            OutputFormat::Webp => "webp",
+            OutputFormat::Avif => "avif",
+            OutputFormat::Ico => "ico",
+            OutputFormat::Bmp => "bmp",
+            OutputFormat::Tiff => "tiff",
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            OutputFormat::Mp4
+            | OutputFormat::Mkv
+            | OutputFormat::Webm
+            | OutputFormat::Ogv
+            | OutputFormat::Avi
+            | OutputFormat::Gif => "Video",
+            OutputFormat::Mp3
+            | OutputFormat::Aac
+            | OutputFormat::Ogg
+            | OutputFormat::Flac
+            | OutputFormat::Wav
+            | OutputFormat::Opus => "Audio",
+            OutputFormat::Png
+            | OutputFormat::Jpg
+            | OutputFormat::Webp
+            | OutputFormat::Avif
+            | OutputFormat::Ico
+            | OutputFormat::Bmp
+            | OutputFormat::Tiff => "Image",
+        }
+    }
+
+    pub fn default_video_codec(self) -> VideoCodec {
+        match self {
+            OutputFormat::Mp4 | OutputFormat::Mkv | OutputFormat::Avi => VideoCodec::H264,
+            OutputFormat::Webm => VideoCodec::Vp9,
+            OutputFormat::Ogv => VideoCodec::Theora,
+            OutputFormat::Gif => VideoCodec::Gif,
+            _ => VideoCodec::None,
+        }
+    }
+
+    pub fn default_audio_codec(self) -> AudioCodec {
+        match self {
+            OutputFormat::Mp4 | OutputFormat::Mkv | OutputFormat::Aac => AudioCodec::Aac,
+            OutputFormat::Webm | OutputFormat::Opus => AudioCodec::Opus,
+            OutputFormat::Ogv | OutputFormat::Ogg => AudioCodec::Vorbis,
+            OutputFormat::Avi | OutputFormat::Mp3 => AudioCodec::Mp3,
+            OutputFormat::Flac => AudioCodec::Flac,
+            OutputFormat::Wav => AudioCodec::Pcm,
+            _ => AudioCodec::None,
+        }
+    }
+
+    pub fn default_engine(self) -> EngineKind {
+        match self {
+            OutputFormat::Png
+            | OutputFormat::Jpg
+            | OutputFormat::Webp
+            | OutputFormat::Ico
+            | OutputFormat::Bmp
+            | OutputFormat::Tiff => EngineKind::NativeRust,
+            _ => EngineKind::Ffmpeg,
+        }
+    }
+
+    pub fn has_lossy_audio_bitrate(self) -> bool {
+        matches!(
+            self,
+            OutputFormat::Mp4
+                | OutputFormat::Mkv
+                | OutputFormat::Webm
+                | OutputFormat::Ogv
+                | OutputFormat::Avi
+                | OutputFormat::Mp3
+                | OutputFormat::Aac
+                | OutputFormat::Ogg
+                | OutputFormat::Opus
+        )
+    }
+
+    pub fn supports_quality_slider(self) -> bool {
+        matches!(
+            self,
+            OutputFormat::Mp4
+                | OutputFormat::Mkv
+                | OutputFormat::Webm
+                | OutputFormat::Ogv
+                | OutputFormat::Avi
+                | OutputFormat::Gif
+                | OutputFormat::Jpg
+                | OutputFormat::Webp
+                | OutputFormat::Avif
+        )
+    }
+}
+
+impl fmt::Display for OutputFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EncodingSpeed {
+    UltraFast,
+    Fast,
+    #[default]
+    Medium,
+    Slow,
+}
+
+impl EncodingSpeed {
+    pub const ALL: &'static [EncodingSpeed] = &[
+        EncodingSpeed::UltraFast,
+        EncodingSpeed::Fast,
+        EncodingSpeed::Medium,
+        EncodingSpeed::Slow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EncodingSpeed::UltraFast => "UltraFast",
+            EncodingSpeed::Fast => "Fast",
+            EncodingSpeed::Medium => "Medium",
+            EncodingSpeed::Slow => "Slow",
         }
     }
 
     pub fn nvenc_preset(self) -> &'static str {
         match self {
-            QualityProfile::High => "p6",
-            QualityProfile::Balanced => "p5",
-            QualityProfile::Fast => "p3",
-            QualityProfile::Compressed => "p5",
-            QualityProfile::Low => "p4",
+            EncodingSpeed::UltraFast => "p1",
+            EncodingSpeed::Fast => "p3",
+            EncodingSpeed::Medium => "p5",
+            EncodingSpeed::Slow => "p7",
         }
     }
 
-    pub fn cpu_crf(self) -> u8 {
+    pub fn x264_preset(self) -> &'static str {
         match self {
-            QualityProfile::High => 18,
-            QualityProfile::Balanced => 21,
-            QualityProfile::Fast => 24,
-            QualityProfile::Compressed => 27,
-            QualityProfile::Low => 32,
+            EncodingSpeed::UltraFast => "ultrafast",
+            EncodingSpeed::Fast => "fast",
+            EncodingSpeed::Medium => "medium",
+            EncodingSpeed::Slow => "slow",
         }
     }
+}
+
+impl fmt::Display for EncodingSpeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Rotation {
+    #[default]
+    None,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotation {
+    pub const ALL: &'static [Rotation] = &[
+        Rotation::None,
+        Rotation::Deg90,
+        Rotation::Deg180,
+        Rotation::Deg270,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            QualityProfile::High => "Alta",
-            QualityProfile::Balanced => "Equilibrado",
-            QualityProfile::Fast => "Rapido",
-            QualityProfile::Compressed => "Comprimido",
-            QualityProfile::Low => "Baixa",
+            Rotation::None => "None",
+            Rotation::Deg90 => "90°",
+            Rotation::Deg180 => "180°",
+            Rotation::Deg270 => "270°",
         }
     }
+}
 
-    pub fn next(self) -> Self {
+impl fmt::Display for Rotation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostConversionAction {
+    #[default]
+    None,
+    MoveToTrash,
+    DeleteInput,
+}
+
+impl PostConversionAction {
+    pub const ALL: &'static [PostConversionAction] = &[
+        PostConversionAction::None,
+        PostConversionAction::MoveToTrash,
+        PostConversionAction::DeleteInput,
+    ];
+
+    pub fn label(self) -> &'static str {
         match self {
-            QualityProfile::High => QualityProfile::Balanced,
-            QualityProfile::Balanced => QualityProfile::Compressed,
-            QualityProfile::Compressed => QualityProfile::Low,
-            QualityProfile::Low => QualityProfile::High,
-            QualityProfile::Fast => QualityProfile::Compressed,
+            PostConversionAction::None => "None",
+            PostConversionAction::MoveToTrash => "Move input to Recycle Bin",
+            PostConversionAction::DeleteInput => "Delete input file",
         }
     }
+}
+
+impl fmt::Display for PostConversionAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+fn default_output_format() -> OutputFormat {
+    OutputFormat::Mp4
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_quality_percent() -> u8 {
+    75
+}
+
+fn default_scale_percent() -> u16 {
+    100
+}
+
+fn default_filename_template() -> String {
+    "(p)(f)".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preset {
     pub id: String,
     pub name: String,
+    /// Optional nested submenu folder path (e.g. ["Scale 75%"] or ["Rotate left"])
+    #[serde(default)]
+    pub folder_path: Vec<String>,
     pub category: String,
     pub engine: EngineKind,
     pub enabled: bool,
     pub input_extensions: Vec<String>,
     pub output_extension: String,
+    #[serde(default = "default_output_format")]
+    pub output_format: OutputFormat,
     pub video_codec: VideoCodec,
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
     pub audio_codec: AudioCodec,
-    pub quality: QualityProfile,
-    /// When true, copies compatible streams directly (-c copy) instead of re-encoding.
-    /// For H.264 presets, remux ONLY happens if the input is ALREADY 8-bit H.264 + compatible audio.
+    /// 0..=100 quality slider (75 = standard balanced, 35 = aggressive low quality)
+    #[serde(default = "default_quality_percent")]
+    pub quality_percent: u8,
+    #[serde(default)]
+    pub encoding_speed: EncodingSpeed,
+    /// 10..=100 percentage scale (100 = original size)
+    #[serde(default = "default_scale_percent")]
+    pub scale_percent: u16,
+    #[serde(default)]
+    pub rotation: Rotation,
+    /// When true, copies compatible streams directly (-c copy) ONLY when input already matches H.264 8-bit + compatible audio and no transforms apply.
+    #[serde(default)]
     pub allow_remux: bool,
-    /// Audio bitrate in kbps for lossy codecs (e.g. 192, 320, 128, 96).
+    /// Audio bitrate in kbps for lossy codecs (64..=320).
     pub audio_bitrate_kbps: Option<u32>,
-    /// Optional target FPS (useful for GIF or light video).
+    /// Optional target FPS (useful for GIF).
     pub target_fps: Option<u32>,
     /// Optional max width preserving aspect ratio (no upscale).
     pub max_width: Option<u32>,
-    /// Optional max height preserving aspect ratio (e.g. 720, 480; no upscale).
+    /// Optional max height preserving aspect ratio (e.g. 720, 1080; no upscale).
     #[serde(default)]
     pub max_height: Option<u32>,
-    /// Optional suffix appended to filename stem (e.g. "_compressed", "_720p").
+    /// Output filename template: `(p)` = parent directory with separator, `(f)` = input stem.
+    #[serde(default = "default_filename_template")]
+    pub filename_template: String,
+    #[serde(default)]
+    pub post_action: PostConversionAction,
+    /// Backward-compat optional suffix (prefer `filename_template`).
+    #[serde(default)]
     pub output_suffix: Option<String>,
 }
 
@@ -148,19 +432,78 @@ impl Preset {
             .unwrap_or(false)
     }
 
+    pub fn nvenc_cq(&self) -> u8 {
+        let q = self.quality_percent.clamp(0, 100) as f32;
+        (50.0 - (q / 100.0) * 34.0).round().clamp(16.0, 50.0) as u8
+    }
+
+    pub fn cpu_crf(&self) -> u8 {
+        let q = self.quality_percent.clamp(0, 100) as f32;
+        (48.0 - (q / 100.0) * 32.0).round().clamp(16.0, 48.0) as u8
+    }
+
+    pub fn display_sidebar_name(&self) -> String {
+        if self.folder_path.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} / {}", self.folder_path.join(" / "), self.name)
+        }
+    }
+
     pub fn resolution_label(&self) -> String {
         if let Some(h) = self.max_height {
             format!("{h}p")
+        } else if self.scale_percent < 100 {
+            format!("{}%", self.scale_percent)
         } else if let Some(w) = self.max_width {
             format!("{w}px")
         } else {
             "Original".into()
         }
     }
+
+    pub fn sync_from_output_format(&mut self, fmt: OutputFormat) {
+        self.output_format = fmt;
+        self.output_extension = fmt.extension().to_string();
+        self.category = fmt.category().to_string();
+        self.engine = fmt.default_engine();
+        self.video_codec = fmt.default_video_codec();
+        self.audio_codec = fmt.default_audio_codec();
+        match fmt.category() {
+            "Video" => {
+                self.audio_enabled = !matches!(fmt, OutputFormat::Gif);
+                if fmt == OutputFormat::Gif && self.target_fps.is_none() {
+                    self.target_fps = Some(15);
+                    self.max_width = Some(720);
+                } else if fmt != OutputFormat::Gif {
+                    self.target_fps = None;
+                }
+                if self.audio_enabled && self.audio_bitrate_kbps.is_none() {
+                    self.audio_bitrate_kbps = Some(192);
+                }
+            }
+            "Audio" => {
+                self.audio_enabled = true;
+                self.allow_remux = false;
+                if fmt.has_lossy_audio_bitrate() && self.audio_bitrate_kbps.is_none() {
+                    self.audio_bitrate_kbps = Some(192);
+                }
+            }
+            "Image" => {
+                self.audio_enabled = false;
+                self.allow_remux = false;
+                self.audio_bitrate_kbps = None;
+                self.target_fps = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub config_version: u32,
     pub prefer_gpu: bool,
     pub prefer_managed_ffmpeg: bool,
     pub max_concurrent_gpu_jobs: usize,
@@ -173,6 +516,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: 2,
             prefer_gpu: true,
             prefer_managed_ffmpeg: true,
             max_concurrent_gpu_jobs: 2,
@@ -193,15 +537,20 @@ impl AppConfig {
                 .with_context(|| format!("Falha ao ler configuracao em {}", path.display()))?;
             match toml::from_str::<Self>(&raw) {
                 Ok(mut cfg) => {
-                    // Gently merge any newly added default presets (e.g. compressed/720p/480p)
-                    if cfg.merge_missing_defaults() {
+                    if cfg.config_version < 2 {
+                        tracing::info!(
+                            "Migrando config v{} -> v2 (presets padrao estilo FileConverter + Video/Audio/Imagem)",
+                            cfg.config_version
+                        );
+                        cfg.config_version = 2;
+                        cfg.presets = default_presets();
                         let _ = cfg.save(paths);
                     }
                     return Ok(cfg);
                 }
                 Err(err) => {
                     tracing::warn!(
-                        "Config invalida em {} ({err}); recriando configuracao padrao",
+                        "Config invalida/legada em {} ({err}); recriando configuracao padrao v2",
                         path.display()
                     );
                 }
@@ -212,19 +561,8 @@ impl AppConfig {
         Ok(cfg)
     }
 
-    /// Adds newly introduced built-in presets without overwriting existing user customizations.
-    fn merge_missing_defaults(&mut self) -> bool {
-        let mut changed = false;
-        for def in default_presets() {
-            if !self.presets.iter().any(|p| p.id == def.id) {
-                self.presets.push(def);
-                changed = true;
-            }
-        }
-        changed
-    }
-
     pub fn reset_presets(&mut self) {
+        self.config_version = 2;
         self.presets = default_presets();
     }
 
@@ -249,10 +587,45 @@ impl AppConfig {
     }
 }
 
+pub fn all_known_input_groups() -> Vec<(&'static str, &'static [&'static str])> {
+    vec![
+        (
+            "Video",
+            &[
+                "3gp", "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpg", "mpeg", "ogv", "ts", "mts",
+                "webm", "wmv",
+            ],
+        ),
+        ("Animated Image", &["gif"]),
+        (
+            "Audio",
+            &[
+                "aac", "aiff", "alac", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma",
+            ],
+        ),
+        (
+            "Image",
+            &[
+                "avif", "bmp", "gif", "heic", "ico", "jfif", "jpeg", "jpg", "png", "qoi", "svg",
+                "tga", "tif", "tiff", "webp",
+            ],
+        ),
+    ]
+}
+
 fn video_inputs() -> Vec<String> {
     [
-        "mp4", "mkv", "mov", "avi", "webm", "wmv", "flv", "m4v", "ts", "mts", "m2ts", "3gp", "ogv",
-        "mpg", "mpeg", "gif",
+        "3gp", "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpg", "mpeg", "ogv", "ts", "mts",
+        "webm", "wmv", "gif",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn audio_inputs() -> Vec<String> {
+    [
+        "aac", "aiff", "alac", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma",
     ]
     .into_iter()
     .map(String::from)
@@ -261,309 +634,366 @@ fn video_inputs() -> Vec<String> {
 
 fn audio_and_video_inputs() -> Vec<String> {
     let mut v = video_inputs();
-    for ext in [
-        "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff", "alac", "ac3", "amr",
-    ] {
-        v.push(ext.to_string());
-    }
+    v.extend(audio_inputs());
     v
 }
 
-pub fn default_presets() -> Vec<Preset> {
-    let vid = video_inputs();
-    let av = audio_and_video_inputs();
+fn image_inputs() -> Vec<String> {
+    [
+        "avif", "bmp", "gif", "heic", "ico", "jfif", "jpeg", "jpg", "png", "qoi", "svg", "tga",
+        "tif", "tiff", "webp",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
 
-    vec![
-        // === Primary H.264 Universal Video Presets (enabled by default) ===
-        Preset {
-            id: "mp4-h264".into(),
-            name: "MP4 (H.264 Compativel)".into(),
+struct PresetBuilder(Preset);
+
+impl PresetBuilder {
+    fn video(id: &str, name: &str, fmt: OutputFormat) -> Self {
+        Self(Preset {
+            id: id.into(),
+            name: name.into(),
+            folder_path: Vec::new(),
             category: "Video".into(),
             engine: EngineKind::Ffmpeg,
             enabled: true,
-            input_extensions: vid.clone(),
-            output_extension: "mp4".into(),
-            video_codec: VideoCodec::H264,
-            audio_codec: AudioCodec::Aac,
-            quality: QualityProfile::Balanced,
-            allow_remux: true,
-            audio_bitrate_kbps: Some(192),
-            target_fps: None,
-            max_width: None,
+            input_extensions: video_inputs(),
+            output_extension: fmt.extension().into(),
+            output_format: fmt,
+            video_codec: fmt.default_video_codec(),
+            audio_enabled: fmt != OutputFormat::Gif,
+            audio_codec: fmt.default_audio_codec(),
+            quality_percent: 75,
+            encoding_speed: EncodingSpeed::Medium,
+            scale_percent: 100,
+            rotation: Rotation::None,
+            allow_remux: matches!(fmt, OutputFormat::Mp4 | OutputFormat::Mkv),
+            audio_bitrate_kbps: if fmt == OutputFormat::Gif {
+                None
+            } else {
+                Some(192)
+            },
+            target_fps: if fmt == OutputFormat::Gif {
+                Some(15)
+            } else {
+                None
+            },
+            max_width: if fmt == OutputFormat::Gif {
+                Some(720)
+            } else {
+                None
+            },
             max_height: None,
+            filename_template: "(p)(f)".into(),
+            post_action: PostConversionAction::None,
             output_suffix: None,
-        },
-        Preset {
-            id: "mp4-compressed".into(),
-            name: "MP4 (Comprimido)".into(),
-            category: "Video".into(),
+        })
+    }
+
+    fn audio(id: &str, name: &str, fmt: OutputFormat, bitrate: Option<u32>) -> Self {
+        Self(Preset {
+            id: id.into(),
+            name: name.into(),
+            folder_path: Vec::new(),
+            category: "Audio".into(),
             engine: EngineKind::Ffmpeg,
             enabled: true,
-            input_extensions: vid.clone(),
-            output_extension: "mp4".into(),
-            video_codec: VideoCodec::H264,
-            audio_codec: AudioCodec::Aac,
-            quality: QualityProfile::Compressed,
+            input_extensions: audio_and_video_inputs(),
+            output_extension: fmt.extension().into(),
+            output_format: fmt,
+            video_codec: VideoCodec::None,
+            audio_enabled: true,
+            audio_codec: fmt.default_audio_codec(),
+            quality_percent: 85,
+            encoding_speed: EncodingSpeed::Medium,
+            scale_percent: 100,
+            rotation: Rotation::None,
             allow_remux: false,
-            audio_bitrate_kbps: Some(128),
+            audio_bitrate_kbps: bitrate,
             target_fps: None,
             max_width: None,
             max_height: None,
-            output_suffix: Some("_compressed".into()),
-        },
-        Preset {
-            id: "mp4-low".into(),
-            name: "MP4 (Baixa Qualidade)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: vid.clone(),
-            output_extension: "mp4".into(),
-            video_codec: VideoCodec::H264,
-            audio_codec: AudioCodec::Aac,
-            quality: QualityProfile::Low,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(96),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: Some("_low".into()),
-        },
-        Preset {
-            id: "mp4-720p".into(),
-            name: "MP4 (720p Leve)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: vid.clone(),
-            output_extension: "mp4".into(),
-            video_codec: VideoCodec::H264,
-            audio_codec: AudioCodec::Aac,
-            quality: QualityProfile::Compressed,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(128),
-            target_fps: None,
-            max_width: None,
-            max_height: Some(720),
-            output_suffix: Some("_720p".into()),
-        },
-        Preset {
-            id: "mp4-480p".into(),
-            name: "MP4 (480p Baixa Res.)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: vid.clone(),
-            output_extension: "mp4".into(),
-            video_codec: VideoCodec::H264,
-            audio_codec: AudioCodec::Aac,
-            quality: QualityProfile::Low,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(96),
-            target_fps: None,
-            max_width: None,
-            max_height: Some(480),
-            output_suffix: Some("_480p".into()),
-        },
-        Preset {
-            id: "mkv-remux".into(),
-            name: "MKV (H.264 Compativel)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: vid.clone(),
-            output_extension: "mkv".into(),
-            video_codec: VideoCodec::H264,
-            audio_codec: AudioCodec::Aac,
-            quality: QualityProfile::Balanced,
-            allow_remux: true,
-            audio_bitrate_kbps: Some(192),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
+            filename_template: "(p)(f)".into(),
+            post_action: PostConversionAction::None,
             output_suffix: None,
-        },
-        Preset {
-            id: "mov-h264".into(),
-            name: "MOV (QuickTime H.264)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
+        })
+    }
+
+    fn image(id: &str, name: &str, fmt: OutputFormat) -> Self {
+        Self(Preset {
+            id: id.into(),
+            name: name.into(),
+            folder_path: Vec::new(),
+            category: "Image".into(),
+            engine: fmt.default_engine(),
             enabled: true,
-            input_extensions: vid.clone(),
-            output_extension: "mov".into(),
-            video_codec: VideoCodec::H264,
-            audio_codec: AudioCodec::Aac,
-            quality: QualityProfile::High,
-            allow_remux: true,
-            audio_bitrate_kbps: Some(256),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: None,
-        },
-        Preset {
-            id: "gif-hq".into(),
-            name: "GIF (Animado)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: vid.clone(),
-            output_extension: "gif".into(),
-            video_codec: VideoCodec::Gif,
+            input_extensions: image_inputs(),
+            output_extension: fmt.extension().into(),
+            output_format: fmt,
+            video_codec: VideoCodec::None,
+            audio_enabled: false,
             audio_codec: AudioCodec::None,
-            quality: QualityProfile::Balanced,
-            allow_remux: false,
-            audio_bitrate_kbps: None,
-            target_fps: Some(15),
-            max_width: Some(720),
-            max_height: None,
-            output_suffix: None,
-        },
-        // === Audio Presets ===
-        Preset {
-            id: "mp3-320".into(),
-            name: "MP3 (320 kbps)".into(),
-            category: "Audio".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: av.clone(),
-            output_extension: "mp3".into(),
-            video_codec: VideoCodec::None,
-            audio_codec: AudioCodec::Mp3,
-            quality: QualityProfile::High,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(320),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: None,
-        },
-        Preset {
-            id: "wav-pcm".into(),
-            name: "WAV (Sem Perdas)".into(),
-            category: "Audio".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: av.clone(),
-            output_extension: "wav".into(),
-            video_codec: VideoCodec::None,
-            audio_codec: AudioCodec::Pcm,
-            quality: QualityProfile::High,
+            quality_percent: 88,
+            encoding_speed: EncodingSpeed::Medium,
+            scale_percent: 100,
+            rotation: Rotation::None,
             allow_remux: false,
             audio_bitrate_kbps: None,
             target_fps: None,
             max_width: None,
             max_height: None,
+            filename_template: "(p)(f)".into(),
+            post_action: PostConversionAction::None,
             output_suffix: None,
-        },
-        Preset {
-            id: "flac-lossless".into(),
-            name: "FLAC (Lossless)".into(),
-            category: "Audio".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: av.clone(),
-            output_extension: "flac".into(),
-            video_codec: VideoCodec::None,
-            audio_codec: AudioCodec::Flac,
-            quality: QualityProfile::High,
-            allow_remux: false,
-            audio_bitrate_kbps: None,
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: None,
-        },
-        Preset {
-            id: "ogg-vorbis".into(),
-            name: "OGG (Vorbis)".into(),
-            category: "Audio".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: av.clone(),
-            output_extension: "ogg".into(),
-            video_codec: VideoCodec::None,
-            audio_codec: AudioCodec::Vorbis,
-            quality: QualityProfile::Balanced,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(192),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: None,
-        },
-        Preset {
-            id: "opus-hq".into(),
-            name: "OPUS (128 kbps)".into(),
-            category: "Audio".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: true,
-            input_extensions: av,
-            output_extension: "opus".into(),
-            video_codec: VideoCodec::None,
-            audio_codec: AudioCodec::Opus,
-            quality: QualityProfile::Balanced,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(128),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: None,
-        },
-        // === Optional Advanced Video Codecs (off by default to keep menu H.264-focused) ===
-        Preset {
-            id: "mp4-hevc".into(),
-            name: "MP4 (HEVC / H.265)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: false,
-            input_extensions: vid.clone(),
-            output_extension: "mp4".into(),
-            video_codec: VideoCodec::Hevc,
-            audio_codec: AudioCodec::Aac,
-            quality: QualityProfile::Balanced,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(192),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: Some("_hevc".into()),
-        },
-        Preset {
-            id: "mp4-av1".into(),
-            name: "MP4 (AV1 GPU)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: false,
-            input_extensions: vid.clone(),
-            output_extension: "mp4".into(),
-            video_codec: VideoCodec::Av1,
-            audio_codec: AudioCodec::Opus,
-            quality: QualityProfile::Balanced,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(160),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: Some("_av1".into()),
-        },
-        Preset {
-            id: "webm-vp9".into(),
-            name: "WebM (Web)".into(),
-            category: "Video".into(),
-            engine: EngineKind::Ffmpeg,
-            enabled: false,
-            input_extensions: vid,
-            output_extension: "webm".into(),
-            video_codec: VideoCodec::Vp9,
-            audio_codec: AudioCodec::Opus,
-            quality: QualityProfile::Balanced,
-            allow_remux: false,
-            audio_bitrate_kbps: Some(128),
-            target_fps: None,
-            max_width: None,
-            max_height: None,
-            output_suffix: None,
-        },
+        })
+    }
+
+    fn folder(mut self, folder: &str) -> Self {
+        self.0.folder_path = vec![folder.into()];
+        self
+    }
+
+    fn quality(mut self, q: u8) -> Self {
+        self.0.quality_percent = q;
+        self
+    }
+
+    fn audio_kbps(mut self, kbps: u32) -> Self {
+        self.0.audio_bitrate_kbps = Some(kbps);
+        self
+    }
+
+    fn no_remux(mut self) -> Self {
+        self.0.allow_remux = false;
+        self
+    }
+
+    fn scale(mut self, pct: u16) -> Self {
+        self.0.scale_percent = pct;
+        self.0.allow_remux = false;
+        self
+    }
+
+    fn max_height(mut self, h: u32) -> Self {
+        self.0.max_height = Some(h);
+        self.0.allow_remux = false;
+        self
+    }
+
+    fn max_width(mut self, w: u32) -> Self {
+        self.0.max_width = Some(w);
+        self
+    }
+
+    fn fps(mut self, fps: u32) -> Self {
+        self.0.target_fps = Some(fps);
+        self
+    }
+
+    fn rotate(mut self, rot: Rotation) -> Self {
+        self.0.rotation = rot;
+        self.0.allow_remux = false;
+        self
+    }
+
+    fn template(mut self, tpl: &str) -> Self {
+        self.0.filename_template = tpl.into();
+        self
+    }
+
+    fn build(self) -> Preset {
+        self.0
+    }
+}
+
+pub fn default_presets() -> Vec<Preset> {
+    vec![
+        // === Root Video & Audio (exact File Converter order) ===
+        PresetBuilder::video("to-mkv", "To Mkv", OutputFormat::Mkv).build(),
+        PresetBuilder::video("to-mp4", "To Mp4", OutputFormat::Mp4).build(),
+        PresetBuilder::video("to-mp4-low", "To Mp4 (low quality)", OutputFormat::Mp4)
+            .quality(35)
+            .audio_kbps(96)
+            .no_remux()
+            .template("(p)(f)_low")
+            .build(),
+        PresetBuilder::video("to-webm", "To Webm", OutputFormat::Webm)
+            .quality(70)
+            .audio_kbps(128)
+            .build(),
+        PresetBuilder::video("to-ogv", "To Ogv", OutputFormat::Ogv)
+            .quality(65)
+            .audio_kbps(128)
+            .build(),
+        PresetBuilder::video("to-avi", "To Avi", OutputFormat::Avi).build(),
+        PresetBuilder::video("to-gif", "To Gif", OutputFormat::Gif).build(),
+        PresetBuilder::video("to-gif-low", "To Gif (low quality)", OutputFormat::Gif)
+            .quality(35)
+            .fps(10)
+            .max_width(480)
+            .template("(p)(f)_low")
+            .build(),
+        PresetBuilder::audio("to-ogg", "To Ogg", OutputFormat::Ogg, Some(192)).build(),
+        PresetBuilder::audio("to-flac", "To Flac", OutputFormat::Flac, None).build(),
+        PresetBuilder::audio("to-wav", "To Wav", OutputFormat::Wav, None).build(),
+        PresetBuilder::audio("to-mp3", "To Mp3", OutputFormat::Mp3, Some(320)).build(),
+        PresetBuilder::audio("to-aac", "To Aac", OutputFormat::Aac, Some(192)).build(),
+        // === Root Images (all enabled by default) ===
+        PresetBuilder::image("to-png", "To Png", OutputFormat::Png).build(),
+        PresetBuilder::image("to-webp", "To Webp", OutputFormat::Webp)
+            .quality(85)
+            .build(),
+        PresetBuilder::image("to-avif", "To Avif", OutputFormat::Avif)
+            .quality(75)
+            .build(),
+        PresetBuilder::image("to-jpg", "To Jpg", OutputFormat::Jpg)
+            .quality(88)
+            .build(),
+        PresetBuilder::image("to-jpg-low", "To Jpg (low quality)", OutputFormat::Jpg)
+            .quality(45)
+            .template("(p)(f)_low")
+            .build(),
+        PresetBuilder::image("to-ico", "To Ico", OutputFormat::Ico).build(),
+        PresetBuilder::image("to-bmp", "To Bmp", OutputFormat::Bmp).build(),
+        PresetBuilder::image("to-tiff", "To Tiff", OutputFormat::Tiff).build(),
+        // === Subfolder: Scale 75% ===
+        PresetBuilder::video("scale-75-mp4", "To Mp4", OutputFormat::Mp4)
+            .folder("Scale 75%")
+            .scale(75)
+            .template("(p)(f)_75p")
+            .build(),
+        PresetBuilder::video("scale-75-mkv", "To Mkv", OutputFormat::Mkv)
+            .folder("Scale 75%")
+            .scale(75)
+            .template("(p)(f)_75p")
+            .build(),
+        PresetBuilder::video("scale-75-gif", "To Gif", OutputFormat::Gif)
+            .folder("Scale 75%")
+            .scale(75)
+            .template("(p)(f)_75p")
+            .build(),
+        PresetBuilder::image("scale-75-png", "To Png", OutputFormat::Png)
+            .folder("Scale 75%")
+            .scale(75)
+            .template("(p)(f)_75p")
+            .build(),
+        PresetBuilder::image("scale-75-jpg", "To Jpg", OutputFormat::Jpg)
+            .folder("Scale 75%")
+            .scale(75)
+            .template("(p)(f)_75p")
+            .build(),
+        PresetBuilder::image("scale-75-webp", "To Webp", OutputFormat::Webp)
+            .folder("Scale 75%")
+            .scale(75)
+            .template("(p)(f)_75p")
+            .build(),
+        // === Subfolder: Scale 50% ===
+        PresetBuilder::video("scale-50-mp4", "To Mp4", OutputFormat::Mp4)
+            .folder("Scale 50%")
+            .scale(50)
+            .template("(p)(f)_50p")
+            .build(),
+        PresetBuilder::image("scale-50-png", "To Png", OutputFormat::Png)
+            .folder("Scale 50%")
+            .scale(50)
+            .template("(p)(f)_50p")
+            .build(),
+        PresetBuilder::image("scale-50-jpg", "To Jpg", OutputFormat::Jpg)
+            .folder("Scale 50%")
+            .scale(50)
+            .template("(p)(f)_50p")
+            .build(),
+        PresetBuilder::image("scale-50-webp", "To Webp", OutputFormat::Webp)
+            .folder("Scale 50%")
+            .scale(50)
+            .template("(p)(f)_50p")
+            .build(),
+        // === Subfolder: Scale 25% ===
+        PresetBuilder::video("scale-25-mp4", "To Mp4", OutputFormat::Mp4)
+            .folder("Scale 25%")
+            .scale(25)
+            .template("(p)(f)_25p")
+            .build(),
+        PresetBuilder::video("scale-25-gif", "To Gif", OutputFormat::Gif)
+            .folder("Scale 25%")
+            .scale(25)
+            .template("(p)(f)_25p")
+            .build(),
+        PresetBuilder::image("scale-25-png", "To Png", OutputFormat::Png)
+            .folder("Scale 25%")
+            .scale(25)
+            .template("(p)(f)_25p")
+            .build(),
+        PresetBuilder::image("scale-25-jpg", "To Jpg", OutputFormat::Jpg)
+            .folder("Scale 25%")
+            .scale(25)
+            .template("(p)(f)_25p")
+            .build(),
+        // === Subfolder: Scale 720p ===
+        PresetBuilder::video("scale-720p-mp4", "To Mp4", OutputFormat::Mp4)
+            .folder("Scale 720p")
+            .max_height(720)
+            .template("(p)(f)_720p")
+            .build(),
+        PresetBuilder::video("scale-720p-mkv", "To Mkv", OutputFormat::Mkv)
+            .folder("Scale 720p")
+            .max_height(720)
+            .template("(p)(f)_720p")
+            .build(),
+        // === Subfolder: Scale 1080p ===
+        PresetBuilder::video("scale-1080p-mp4", "To Mp4", OutputFormat::Mp4)
+            .folder("Scale 1080p")
+            .max_height(1080)
+            .template("(p)(f)_1080p")
+            .build(),
+        PresetBuilder::video("scale-1080p-mkv", "To Mkv", OutputFormat::Mkv)
+            .folder("Scale 1080p")
+            .max_height(1080)
+            .template("(p)(f)_1080p")
+            .build(),
+        // === Subfolder: Rotate left ===
+        PresetBuilder::video("rotate-left-mp4", "To Mp4", OutputFormat::Mp4)
+            .folder("Rotate left")
+            .rotate(Rotation::Deg270)
+            .template("(p)(f)_rotL")
+            .build(),
+        PresetBuilder::image("rotate-left-png", "To Png", OutputFormat::Png)
+            .folder("Rotate left")
+            .rotate(Rotation::Deg270)
+            .template("(p)(f)_rotL")
+            .build(),
+        PresetBuilder::image("rotate-left-jpg", "To Jpg", OutputFormat::Jpg)
+            .folder("Rotate left")
+            .rotate(Rotation::Deg270)
+            .template("(p)(f)_rotL")
+            .build(),
+        PresetBuilder::image("rotate-left-webp", "To Webp", OutputFormat::Webp)
+            .folder("Rotate left")
+            .rotate(Rotation::Deg270)
+            .template("(p)(f)_rotL")
+            .build(),
+        // === Subfolder: Rotate right ===
+        PresetBuilder::video("rotate-right-mp4", "To Mp4", OutputFormat::Mp4)
+            .folder("Rotate right")
+            .rotate(Rotation::Deg90)
+            .template("(p)(f)_rotR")
+            .build(),
+        PresetBuilder::image("rotate-right-png", "To Png", OutputFormat::Png)
+            .folder("Rotate right")
+            .rotate(Rotation::Deg90)
+            .template("(p)(f)_rotR")
+            .build(),
+        PresetBuilder::image("rotate-right-jpg", "To Jpg", OutputFormat::Jpg)
+            .folder("Rotate right")
+            .rotate(Rotation::Deg90)
+            .template("(p)(f)_rotR")
+            .build(),
+        PresetBuilder::image("rotate-right-webp", "To Webp", OutputFormat::Webp)
+            .folder("Rotate right")
+            .rotate(Rotation::Deg90)
+            .template("(p)(f)_rotR")
+            .build(),
     ]
 }

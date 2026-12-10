@@ -1,0 +1,330 @@
+use anyhow::Result;
+#[cfg(windows)]
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::config::AppConfig;
+
+#[derive(Debug, Clone)]
+pub struct IntegrationStatus {
+    pub installed: bool,
+    pub details: String,
+}
+
+pub struct OsIntegration;
+
+impl OsIntegration {
+    pub fn status() -> IntegrationStatus {
+        #[cfg(windows)]
+        {
+            windows_impl::status()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_impl::status()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            IntegrationStatus {
+                installed: false,
+                details: "Integracao nativa disponivel para Windows e Linux".into(),
+            }
+        }
+    }
+
+    pub fn install(app_exe: &Path, config: &AppConfig) -> Result<String> {
+        #[cfg(windows)]
+        {
+            windows_impl::install(app_exe, config)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_impl::install(app_exe, config)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (app_exe, config);
+            Ok("Integracao nao suportada nesta plataforma".into())
+        }
+    }
+
+    pub fn uninstall(config: &AppConfig) -> Result<String> {
+        #[cfg(windows)]
+        {
+            windows_impl::uninstall(config)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_impl::uninstall(config)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = config;
+            Ok("Nada para remover nesta plataforma".into())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn all_supported_extensions(config: &AppConfig) -> BTreeSet<String> {
+    let mut exts = BTreeSet::new();
+    for p in &config.presets {
+        if p.enabled {
+            for ext in &p.input_extensions {
+                exts.insert(ext.trim_start_matches('.').to_ascii_lowercase());
+            }
+        }
+    }
+    exts
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use anyhow::Context;
+    use std::path::PathBuf;
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    const MENU_ROOT_NAME: &str = "XConversion";
+    const SHELL_COM_CLSID: &str = "{8F4A9C1D-7E2B-4B8F-9C3E-5D1A2B3C4D5E}";
+
+    pub fn status() -> IntegrationStatus {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let classic_ok = hkcu
+            .open_subkey(r"Software\Classes\SystemFileAssociations\.mp4\shell\XConversion")
+            .is_ok();
+        let com_ok = hkcu
+            .open_subkey(format!(r"Software\Classes\CLSID\{SHELL_COM_CLSID}"))
+            .is_ok();
+
+        let details = match (com_ok, classic_ok) {
+            (true, true) => "Menu Windows 11 (COM/DLL) + Menu Classico ativos".into(),
+            (false, true) => "Menu Classico do Explorer ativo (HKCU, sem admin)".into(),
+            (true, false) => "COM Shell Extension registrada".into(),
+            (false, false) => "Menu de contexto ainda nao registrado".into(),
+        };
+
+        IntegrationStatus {
+            installed: classic_ok || com_ok,
+            details,
+        }
+    }
+
+    pub fn install(app_exe: &Path, config: &AppConfig) -> Result<String> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let exe_str = app_exe.to_string_lossy().to_string();
+
+        // 1. Register cascading classic context menu per extension under HKCU (works on Win10 & Win11 immediately, zero admin)
+        let exts = all_supported_extensions(config);
+        for ext in &exts {
+            let matching = config.matching_presets_for_extension(ext);
+            if matching.is_empty() {
+                continue;
+            }
+
+            let base_key_path = format!(
+                r"Software\Classes\SystemFileAssociations\.{ext}\shell\{MENU_ROOT_NAME}"
+            );
+            let _ = hkcu.delete_subkey_all(&base_key_path);
+            let (menu_key, _) = hkcu
+                .create_subkey(&base_key_path)
+                .with_context(|| format!("Falha criando chave {base_key_path}"))?;
+
+            menu_key.set_value("MUIVerb", &"XConversion")?;
+            menu_key.set_value("SubCommands", &"")?;
+            menu_key.set_value("Icon", &format!("{exe_str},0"))?;
+
+            let (shell_sub, _) = menu_key.create_subkey("shell")?;
+
+            for (idx, preset) in matching.iter().enumerate() {
+                let item_name = format!("{:02}_{}", idx, preset.id);
+                let (item_key, _) = shell_sub.create_subkey(&item_name)?;
+                item_key.set_value("MUIVerb", &preset.name)?;
+                let (cmd_key, _) = item_key.create_subkey("command")?;
+                let cmdline = format!("\"{exe_str}\" convert --preset {} \"%1\"", preset.id);
+                cmd_key.set_value("", &cmdline)?;
+            }
+
+            // Add Settings entry at the bottom of the submenu
+            let (cfg_key, _) = shell_sub.create_subkey("99_settings")?;
+            cfg_key.set_value("MUIVerb", &"Configuracoes...")?;
+            cfg_key.set_value("CommandFlags", &0x20u32)?; // ECF_SEPARATORBEFORE
+            let (cfg_cmd, _) = cfg_key.create_subkey("command")?;
+            cfg_cmd.set_value("", &format!("\"{exe_str}\" settings"))?;
+        }
+
+        // 2. If xconversion_shell.dll sits next to xconversion.exe, register its COM CLSID in HKCU
+        let dll_path = find_shell_dll(app_exe);
+        let mut msg = format!(
+            "Menu de contexto classico registrado para {} extensoes (zero processo em segundo plano).",
+            exts.len()
+        );
+
+        if let Some(dll) = dll_path {
+            let clsid_path = format!(r"Software\Classes\CLSID\{SHELL_COM_CLSID}");
+            let (clsid_key, _) = hkcu.create_subkey(&clsid_path)?;
+            clsid_key.set_value("", &"XConversion Explorer Command")?;
+            let (inproc, _) = clsid_key.create_subkey("InprocServer32")?;
+            inproc.set_value("", &dll.to_string_lossy().to_string())?;
+            inproc.set_value("ThreadingModel", &"Apartment")?;
+            msg.push_str(&format!(
+                "\nCOM DLL nativa registrada ({}). Para ativar no topo do menu moderno do Windows 11, execute o instalador Sparse MSIX incluso.",
+                dll.display()
+            ));
+        }
+
+        Ok(msg)
+    }
+
+    pub fn uninstall(config: &AppConfig) -> Result<String> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let exts = all_supported_extensions(config);
+        for ext in &exts {
+            let base_key_path = format!(
+                r"Software\Classes\SystemFileAssociations\.{ext}\shell\{MENU_ROOT_NAME}"
+            );
+            let _ = hkcu.delete_subkey_all(&base_key_path);
+        }
+        let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\CLSID\{SHELL_COM_CLSID}"));
+        Ok("Menu de contexto do XConversion removido do Registro.".into())
+    }
+
+    fn find_shell_dll(app_exe: &Path) -> Option<PathBuf> {
+        let dir = app_exe.parent()?;
+        let candidate = dir.join("xconversion_shell.dll");
+        if candidate.exists() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    fn home_dir() -> PathBuf {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn status() -> IntegrationStatus {
+        let home = home_dir();
+        let dolphin = home.join(".local/share/kio/servicemenus/xconversion.desktop").exists();
+        let nautilus = home.join(".local/share/nautilus/scripts/XConversion").exists();
+        let nemo = home.join(".local/share/nemo/actions/xconversion-mp4-h264.nemo_action").exists();
+
+        let mut active = Vec::new();
+        if dolphin {
+            active.push("KDE Dolphin");
+        }
+        if nautilus {
+            active.push("GNOME Nautilus");
+        }
+        if nemo {
+            active.push("Nemo");
+        }
+
+        if active.is_empty() {
+            IntegrationStatus {
+                installed: false,
+                details: "Menus de contexto Linux ainda nao instalados".into(),
+            }
+        } else {
+            IntegrationStatus {
+                installed: true,
+                details: format!("Ativo em: {}", active.join(", ")),
+            }
+        }
+    }
+
+    pub fn install(app_exe: &Path, config: &AppConfig) -> Result<String> {
+        let home = home_dir();
+        let exe = app_exe.to_string_lossy().to_string();
+        let enabled_presets: Vec<_> = config.presets.iter().filter(|p| p.enabled).collect();
+
+        // 1. Desktop Application Entry (~/.local/share/applications/xconversion.desktop)
+        let apps_dir = home.join(".local/share/applications");
+        std::fs::create_dir_all(&apps_dir)?;
+        let app_desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=XConversion\nComment=Conversor universal de arquivos em Rust\nExec=\"{exe}\" %F\nTerminal=false\nCategories=AudioVideo;Utility;\n"
+        );
+        std::fs::write(apps_dir.join("xconversion.desktop"), app_desktop)?;
+
+        // 2. KDE Dolphin ServiceMenu (~/.local/share/kio/servicemenus/xconversion.desktop)
+        let kio_dir = home.join(".local/share/kio/servicemenus");
+        std::fs::create_dir_all(&kio_dir)?;
+        let action_ids: Vec<String> = enabled_presets.iter().map(|p| p.id.clone()).collect();
+        let mut dolphin = format!(
+            "[Desktop Entry]\nType=Service\nMimeType=video/*;audio/*;\nActions={};\nX-KDE-Submenu=XConversion\n\n",
+            action_ids.join(";")
+        );
+        for p in &enabled_presets {
+            dolphin.push_str(&format!(
+                "[Desktop Action {}]\nName={}\nExec=\"{}\" convert --preset {} %F\n\n",
+                p.id, p.name, exe, p.id
+            ));
+        }
+        let dolphin_path = kio_dir.join("xconversion.desktop");
+        std::fs::write(&dolphin_path, dolphin)?;
+        std::fs::set_permissions(&dolphin_path, std::fs::Permissions::from_mode(0o755))?;
+
+        // 3. GNOME Nautilus Scripts (~/.local/share/nautilus/scripts/XConversion/<Preset>)
+        let naut_dir = home.join(".local/share/nautilus/scripts/XConversion");
+        if naut_dir.exists() {
+            let _ = std::fs::remove_dir_all(&naut_dir);
+        }
+        std::fs::create_dir_all(&naut_dir)?;
+        for p in &enabled_presets {
+            let safe_name = p.name.replace('/', "-");
+            let script_path = naut_dir.join(safe_name);
+            let script = format!(
+                "#!/usr/bin/env bash\nexec \"{exe}\" convert --preset {} \"$@\"\n",
+                p.id
+            );
+            std::fs::write(&script_path, script)?;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        // 4. Cinnamon Nemo Actions (~/.local/share/nemo/actions/)
+        let nemo_dir = home.join(".local/share/nemo/actions");
+        std::fs::create_dir_all(&nemo_dir)?;
+        for p in &enabled_presets {
+            let exts = p.input_extensions.join(";");
+            let action = format!(
+                "[Nemo Action]\nName=XConversion: {}\nExec=\"{}\" convert --preset {} %F\nSelection=any\nExtensions={};\n",
+                p.name, exe, p.id, exts
+            );
+            std::fs::write(
+                nemo_dir.join(format!("xconversion-{}.nemo_action", p.id)),
+                action,
+            )?;
+        }
+
+        Ok(format!(
+            "Integracao Linux instalada para KDE Dolphin, GNOME Nautilus e Nemo ({} presets).",
+            enabled_presets.len()
+        ))
+    }
+
+    pub fn uninstall(config: &AppConfig) -> Result<String> {
+        let home = home_dir();
+        let _ = std::fs::remove_file(home.join(".local/share/applications/xconversion.desktop"));
+        let _ = std::fs::remove_file(home.join(".local/share/kio/servicemenus/xconversion.desktop"));
+        let _ = std::fs::remove_dir_all(home.join(".local/share/nautilus/scripts/XConversion"));
+        for p in &config.presets {
+            let _ = std::fs::remove_file(
+                home.join(format!(
+                    ".local/share/nemo/actions/xconversion-{}.nemo_action",
+                    p.id
+                )),
+            );
+        }
+        Ok("Integracao de menu de contexto Linux removida.".into())
+    }
+}

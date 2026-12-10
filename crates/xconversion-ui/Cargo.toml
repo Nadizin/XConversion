@@ -1,0 +1,20 @@
+[package]
+name = "xconversion-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xconversion"
+path = "src/main.rs"
+
+[dependencies]
+xconversion-core = { path = "../xconversion-core" }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+iced.workspace = true
+rfd.workspace = true
+open.workspace = true

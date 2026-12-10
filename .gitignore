@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+*.pdb
+*.msix
+*.cer
+*.pfx
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.mp3
+*.wav
+*.flac
+*.gif
+.DS_Store
+Thumbs.db

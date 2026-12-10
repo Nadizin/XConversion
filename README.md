@@ -1,0 +1,59 @@
+# XConversion
+
+Conversor universal de arquivos **100% em Rust** inspirado na praticidade instantânea do **FileConverter** e na modularidade de motores sob demanda do **Filee** — feito para ser ultraleve, com **0 MB de memória em segundo plano**, tema **AMOLED preto e branco** e suporte real a GPUs modernas como a **NVIDIA RTX 5060 (Blackwell)**.
+
+## Por que o XConversion existe?
+
+1. **Zero processo em segundo plano:** diferente de apps residentes com bandeja/atalho global, nada fica aberto consumindo RAM. A extensão de menu de contexto só carrega sob demanda quando você clica com o botão direito e dispara o `xconversion`, que converte e fecha.
+2. **Sem travamento em GPUs novas (RTX 5060 / NVENC 9ª gen):**
+   - Baixa automaticamente sob demanda um **FFmpeg moderno (9.1+ no Windows / master GPL no Linux)** em vez de depender de binários antigos de 2023.
+   - Faz um **probe real de 2 frames** em cada encoder (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`, `amf`, `qsv`, `vaapi`) para garantir que o codec realmente funciona no driver instalado.
+   - Usa **`-progress pipe:1`** com drenagem assíncrona separada de `stdout` e `stderr`, eliminando deadlocks de buffer que congelavam a barra de progresso no meio.
+   - **Smart Remux:** ao trocar apenas o container (ex.: `.mkv` → `.mp4` com codecs compatíveis), faz `-c copy` em ~1 segundo sem re-encodar.
+   - **Fallback automático para CPU:** se qualquer vídeo/filtro incompatível falhar na GPU, o motor cai automaticamente para `libx264`/`libx265`/`libsvtav1` sem interromper seu lote.
+3. **Interface AMOLED Nativa (`iced` + `tiny-skia`):** abre instantaneamente (~30–50 ms), usa ~15–25 MB de RAM enquanto converte e não disputa contexto/VRAM da GPU com o NVENC.
+4. **Multiplataforma (Windows + Linux):**
+   - **Windows 11 / 10:** DLL COM nativa em Rust (`xconversion_shell.dll`, `IExplorerCommand`) para o menu moderno do Windows 11 + fallback clássico automático no Registro (`HKCU`, sem admin).
+   - **Linux:** integração nativa sem daemon para **KDE Dolphin** (ServiceMenu), **GNOME Nautilus** (Scripts) e **Cinnamon Nemo** (Actions), com suporte a **NVENC** e **VAAPI**.
+
+---
+
+## Estrutura do Projeto
+
+- `crates/xconversion-core`: presets TOML, detecção real de GPU, downloader sob demanda de FFmpeg, motor assíncrono de conversão + Smart Remux, e instalador de menu de contexto Windows/Linux.
+- `crates/xconversion-ui`: binário principal (`xconversion`) com interface AMOLED em `iced` (popup compacto ao converter via menu direito + painel completo de presets/GPU/sistema).
+- `crates/xconversion-shell`: DLL COM nativa (`xconversion_shell.dll`) para o menu moderno do Windows 11.
+- `crates/xconversion-cli`: CLI (`xconversion-cli`) para diagnósticos (`doctor`), scripts e automação.
+
+---
+
+## Instalação Rápida
+
+### Windows 11 / 10
+1. Baixe `XConversion-windows-x86_64.zip` na aba **Releases**.
+2. Extraia e execute `install-windows.ps1` (ou abra `xconversion.exe` → aba **Menu Direito** → **Registrar Menu**).
+3. Clique com o botão direito em qualquer vídeo/áudio → **XConversion**.
+   - *Dica Windows 11:* com o **Modo de Desenvolvedor** ativo, o `install-windows.ps1` registra também o **Sparse MSIX Package** para o submenu aparecer direto no topo do menu moderno do Windows 11.
+
+### Linux
+1. Baixe `XConversion-linux-x86_64.tar.gz` na aba **Releases**.
+2. Extraia e rode:
+   ```bash
+   chmod +x install-linux.sh
+   ./install-linux.sh
+   ```
+3. O submenu **XConversion** ficará disponível no **Dolphin**, **Nautilus** e **Nemo**.
+
+---
+
+## Compilar localmente
+
+```bash
+cargo build --release --workspace
+```
+
+Para testar a GPU e baixar o motor FFmpeg via CLI:
+```bash
+cargo run --release -p xconversion-cli -- install-engine
+cargo run --release -p xconversion-cli -- doctor --reprobe
+```

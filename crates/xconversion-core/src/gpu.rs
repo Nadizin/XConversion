@@ -40,6 +40,13 @@ pub struct DetectedGpu {
     pub vendor: GpuVendor,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwDecodeConfig {
+    pub hwaccel: &'static str,
+    pub label: String,
+    pub device_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareEncoder {
     pub codec: VideoCodec,
@@ -64,6 +71,102 @@ pub struct GpuCapabilities {
 }
 
 impl GpuCapabilities {
+    pub fn best_hwaccel_for_decode(&self, preferred: PreferredGpuVendor) -> Option<HwDecodeConfig> {
+        let has_vendor = |v: GpuVendor| {
+            self.encoders.iter().any(|e| e.vendor == v)
+                || self.detected_gpus.iter().any(|g| g.vendor == v)
+        };
+
+        let target_vendor = match preferred {
+            PreferredGpuVendor::Auto => None,
+            PreferredGpuVendor::Nvidia if has_vendor(GpuVendor::Nvidia) => Some(GpuVendor::Nvidia),
+            PreferredGpuVendor::Amd if has_vendor(GpuVendor::Amd) => Some(GpuVendor::Amd),
+            PreferredGpuVendor::Intel if has_vendor(GpuVendor::Intel) => Some(GpuVendor::Intel),
+            _ => None,
+        };
+
+        let vendor = target_vendor
+            .or_else(|| {
+                [
+                    GpuVendor::Nvidia,
+                    GpuVendor::Amd,
+                    GpuVendor::Intel,
+                    GpuVendor::MediaFoundation,
+                ]
+                .into_iter()
+                .find(|&v| self.encoders.iter().any(|e| e.vendor == v))
+            })
+            .or_else(|| {
+                if self.primary_vendor != GpuVendor::CpuOnly {
+                    Some(self.primary_vendor)
+                } else {
+                    None
+                }
+            })?;
+
+        match vendor {
+            GpuVendor::Nvidia => Some(HwDecodeConfig {
+                hwaccel: "cuda",
+                label: "NVDEC + GIF".into(),
+                device_path: None,
+            }),
+            GpuVendor::Amd => {
+                #[cfg(target_os = "linux")]
+                {
+                    let dev = self
+                        .encoders
+                        .iter()
+                        .find(|e| e.vendor == GpuVendor::Amd && e.device_path.is_some())
+                        .and_then(|e| e.device_path.clone())
+                        .unwrap_or_else(|| "/dev/dri/renderD128".into());
+                    Some(HwDecodeConfig {
+                        hwaccel: "vaapi",
+                        label: "AMD VAAPI + GIF".into(),
+                        device_path: Some(dev),
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Some(HwDecodeConfig {
+                        hwaccel: "d3d11va",
+                        label: "AMD GPU + GIF".into(),
+                        device_path: None,
+                    })
+                }
+            }
+            GpuVendor::Intel => {
+                #[cfg(target_os = "linux")]
+                {
+                    let dev = self
+                        .encoders
+                        .iter()
+                        .find(|e| e.vendor == GpuVendor::Intel && e.device_path.is_some())
+                        .and_then(|e| e.device_path.clone())
+                        .unwrap_or_else(|| "/dev/dri/renderD128".into());
+                    Some(HwDecodeConfig {
+                        hwaccel: "vaapi",
+                        label: "Intel VAAPI + GIF".into(),
+                        device_path: Some(dev),
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Some(HwDecodeConfig {
+                        hwaccel: "d3d11va",
+                        label: "Intel GPU + GIF".into(),
+                        device_path: None,
+                    })
+                }
+            }
+            GpuVendor::MediaFoundation => Some(HwDecodeConfig {
+                hwaccel: "d3d11va",
+                label: "GPU D3D11 + GIF".into(),
+                device_path: None,
+            }),
+            GpuVendor::CpuOnly => None,
+        }
+    }
+
     pub fn best_encoder_for(
         &self,
         codec: VideoCodec,

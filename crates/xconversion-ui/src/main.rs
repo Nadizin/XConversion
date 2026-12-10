@@ -672,6 +672,7 @@ impl XConversionApp {
                     p.scale_percent = pct;
                     p.max_height = None;
                     if pct < 100 {
+                        p.max_width = None;
                         p.allow_remux = false;
                     }
                     self.presets_dirty = true;
@@ -1408,7 +1409,7 @@ impl XConversionApp {
                 );
             }
 
-            if p.category == "Video" && p.output_format != OutputFormat::Gif {
+            if p.category == "Video" {
                 visual_sec = visual_sec.push(
                     row![
                         text("Encoding speed")
@@ -1497,7 +1498,7 @@ impl XConversionApp {
             }
             visual_sec = visual_sec.push(rot_row);
 
-            if p.category == "Video" && p.output_format != OutputFormat::Gif {
+            if p.category == "Video" {
                 let active_mb = p.max_size_mb;
                 let is_limit = |target: Option<f32>| match (active_mb, target) {
                     (None, None) => true,

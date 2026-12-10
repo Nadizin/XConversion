@@ -384,6 +384,171 @@ async fn execute_single_job(
         MediaInfo::default()
     };
 
+    if job.preset.video_codec == VideoCodec::Gif {
+        let palette_path = unique_temp_palette_path(job.id);
+        let _palette_guard = TempFileGuard(palette_path.clone());
+
+        let (primary_backend, pass1_args, pass2_args) = build_gif_two_pass_args(
+            &job.input,
+            &palette_path,
+            &output,
+            &job.preset,
+            &media,
+            gpu,
+            config.prefer_gpu,
+            config.preferred_gpu_vendor,
+            false,
+        );
+
+        let _ = tx.send(ConversionEvent::Started {
+            job_id: job.id,
+            backend: primary_backend.clone(),
+            duration_secs: media.duration_secs,
+        });
+        let _ = tx.send(ConversionEvent::Progress {
+            job_id: job.id,
+            metrics: ProgressMetrics {
+                percent: 5.0,
+                total_duration_secs: media.duration_secs,
+                ..Default::default()
+            },
+        });
+
+        match run_gif_two_pass(
+            job.id,
+            ffmpeg_path,
+            &pass1_args,
+            &pass2_args,
+            media.duration_secs,
+            tx,
+            Arc::clone(&cancel_flag),
+        )
+        .await
+        {
+            Ok(()) => {
+                let output_size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                let _ = apply_post_action(&job.input, job.preset.post_action);
+                let _ = tx.send(ConversionEvent::Completed {
+                    job_id: job.id,
+                    result: ConversionResult {
+                        input: job.input,
+                        output,
+                        backend: primary_backend,
+                        elapsed_secs: started_at.elapsed().as_secs_f64(),
+                        input_size_bytes: input_size,
+                        output_size_bytes: output_size,
+                    },
+                });
+            }
+            Err(RunError::Cancelled) => {
+                let _ = std::fs::remove_file(&output);
+                let _ = tx.send(ConversionEvent::Cancelled { job_id: job.id });
+            }
+            Err(RunError::Failed(first_err)) => {
+                let _ = std::fs::remove_file(&output);
+                let _ = std::fs::remove_file(&palette_path);
+
+                if !cancel_flag.load(Ordering::Relaxed) {
+                    if matches!(primary_backend, ConversionBackend::Gpu { .. }) {
+                        let _ = tx.send(ConversionEvent::FallbackToCpu {
+                            job_id: job.id,
+                            reason: first_err.clone(),
+                        });
+                    }
+
+                    let (cpu_backend_raw, cpu_p1, cpu_p2) = build_gif_two_pass_args(
+                        &job.input,
+                        &palette_path,
+                        &output,
+                        &job.preset,
+                        &media,
+                        gpu,
+                        false,
+                        PreferredGpuVendor::Auto,
+                        true,
+                    );
+
+                    let fallback_backend = if matches!(primary_backend, ConversionBackend::Gpu { .. }) {
+                        match cpu_backend_raw {
+                            ConversionBackend::Cpu { encoder } => ConversionBackend::CpuFallback {
+                                encoder,
+                                gpu_error: first_err.clone(),
+                            },
+                            other => other,
+                        }
+                    } else {
+                        cpu_backend_raw
+                    };
+
+                    let _ = tx.send(ConversionEvent::Started {
+                        job_id: job.id,
+                        backend: fallback_backend.clone(),
+                        duration_secs: media.duration_secs,
+                    });
+                    let _ = tx.send(ConversionEvent::Progress {
+                        job_id: job.id,
+                        metrics: ProgressMetrics {
+                            percent: 5.0,
+                            total_duration_secs: media.duration_secs,
+                            ..Default::default()
+                        },
+                    });
+
+                    match run_gif_two_pass(
+                        job.id,
+                        ffmpeg_path,
+                        &cpu_p1,
+                        &cpu_p2,
+                        media.duration_secs,
+                        tx,
+                        cancel_flag,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let output_size =
+                                std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                            let _ = apply_post_action(&job.input, job.preset.post_action);
+                            let _ = tx.send(ConversionEvent::Completed {
+                                job_id: job.id,
+                                result: ConversionResult {
+                                    input: job.input,
+                                    output,
+                                    backend: fallback_backend,
+                                    elapsed_secs: started_at.elapsed().as_secs_f64(),
+                                    input_size_bytes: input_size,
+                                    output_size_bytes: output_size,
+                                },
+                            });
+                        }
+                        Err(RunError::Cancelled) => {
+                            let _ = std::fs::remove_file(&output);
+                            let _ = tx.send(ConversionEvent::Cancelled { job_id: job.id });
+                        }
+                        Err(RunError::Failed(cpu_err)) => {
+                            let _ = std::fs::remove_file(&output);
+                            let msg = if matches!(primary_backend, ConversionBackend::Gpu { .. }) {
+                                format!("Falha GPU: {first_err}\nFalha CPU: {cpu_err}")
+                            } else {
+                                format!("Falha stats=diff: {first_err}\nFalha stats=full: {cpu_err}")
+                            };
+                            let _ = tx.send(ConversionEvent::Failed {
+                                job_id: job.id,
+                                error: msg,
+                            });
+                        }
+                    }
+                } else {
+                    let _ = tx.send(ConversionEvent::Failed {
+                        job_id: job.id,
+                        error: first_err,
+                    });
+                }
+            }
+        }
+        return;
+    }
+
     let (primary_backend, primary_args) = build_ffmpeg_args(
         &job.input,
         &output,
@@ -408,6 +573,8 @@ async fn execute_single_job(
         media.duration_secs,
         tx,
         Arc::clone(&cancel_flag),
+        0.0,
+        100.0,
     )
     .await
     {
@@ -477,6 +644,8 @@ async fn execute_single_job(
                     media.duration_secs,
                     tx,
                     cancel_flag,
+                    0.0,
+                    100.0,
                 )
                 .await
                 {
@@ -534,6 +703,70 @@ enum RunError {
     Failed(String),
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn unique_temp_palette_path(job_id: usize) -> PathBuf {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "xconv_pal_{}_{}_{}.png",
+        std::process::id(),
+        job_id,
+        ts
+    ))
+}
+
+async fn run_gif_two_pass(
+    job_id: usize,
+    ffmpeg_path: &Path,
+    pass1_args: &[String],
+    pass2_args: &[String],
+    total_duration_secs: f64,
+    tx: &mpsc::UnboundedSender<ConversionEvent>,
+    cancel_flag: Arc<AtomicBool>,
+) -> std::result::Result<(), RunError> {
+    run_ffmpeg_with_progress(
+        job_id,
+        ffmpeg_path,
+        pass1_args,
+        total_duration_secs,
+        tx,
+        Arc::clone(&cancel_flag),
+        5.0,
+        25.0,
+    )
+    .await?;
+
+    let _ = tx.send(ConversionEvent::Progress {
+        job_id,
+        metrics: ProgressMetrics {
+            percent: 25.0,
+            total_duration_secs,
+            ..Default::default()
+        },
+    });
+
+    run_ffmpeg_with_progress(
+        job_id,
+        ffmpeg_path,
+        pass2_args,
+        total_duration_secs,
+        tx,
+        cancel_flag,
+        25.0,
+        100.0,
+    )
+    .await
+}
+
 async fn run_ffmpeg_with_progress(
     job_id: usize,
     ffmpeg_path: &Path,
@@ -541,6 +774,8 @@ async fn run_ffmpeg_with_progress(
     total_duration_secs: f64,
     tx: &mpsc::UnboundedSender<ConversionEvent>,
     cancel_flag: Arc<AtomicBool>,
+    progress_start: f32,
+    progress_end: f32,
 ) -> std::result::Result<(), RunError> {
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(args)
@@ -609,18 +844,24 @@ async fn run_ffmpeg_with_progress(
                         }
                     }
                     "progress" => {
+                        let span = (progress_end - progress_start).max(0.0);
                         if total_duration_secs > 0.0 {
-                            let pct = ((current.out_time_secs / total_duration_secs) * 100.0)
-                                .clamp(0.0, if val == "end" { 100.0 } else { 99.5 })
-                                as f32;
-                            current.percent = pct;
+                            let raw_pct = ((current.out_time_secs / total_duration_secs) * 100.0)
+                                .clamp(0.0, 100.0) as f32;
+                            let mapped = progress_start + (raw_pct / 100.0) * span;
+                            let max_cap = if val == "end" {
+                                progress_end
+                            } else {
+                                (progress_end - 0.5).max(progress_start)
+                            };
+                            current.percent = mapped.clamp(progress_start, max_cap);
 
                             let remaining = (total_duration_secs - current.out_time_secs).max(0.0);
                             if current.speed_x > 0.01 {
                                 current.eta_secs = Some(remaining / current.speed_x as f64);
                             }
                         } else if val == "end" {
-                            current.percent = 100.0;
+                            current.percent = progress_end;
                         }
 
                         let _ = tx_prog.send(ConversionEvent::Progress {
@@ -752,6 +993,176 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
         "mkv" => true,
         _ => false,
     }
+}
+
+fn build_gif_scale_expr(preset: &Preset, max_dim: u32, flags: &str) -> String {
+    if let Some(max_h) = preset.max_height {
+        format!("scale=-2:'min({max_h},ih)':flags={flags}")
+    } else if preset.scale_percent > 0 && preset.scale_percent < 100 {
+        let pct = preset.scale_percent;
+        format!("scale=trunc(iw*{pct}/100/2)*2:trunc(ih*{pct}/100/2)*2:flags={flags}")
+    } else {
+        format!(
+            "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease:flags={flags}"
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_gif_two_pass_args(
+    input: &Path,
+    palette_path: &Path,
+    output: &Path,
+    preset: &Preset,
+    media: &MediaInfo,
+    gpu: &GpuCapabilities,
+    prefer_gpu: bool,
+    preferred_gpu: PreferredGpuVendor,
+    force_cpu: bool,
+) -> (ConversionBackend, Vec<String>, Vec<String>) {
+    let input_ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let hw_dec = if !force_cpu && prefer_gpu && input_ext != "gif" {
+        gpu.best_hwaccel_for_decode(preferred_gpu)
+    } else {
+        None
+    };
+
+    let mut fps = preset.target_fps.unwrap_or(15).clamp(2, 30);
+    let mut max_dim = preset.max_width.unwrap_or(720);
+    let (mut max_colors, bayer_scale) = if preset.quality_percent >= 70 {
+        (256u16, 3u8)
+    } else if preset.quality_percent >= 45 {
+        (128u16, 4u8)
+    } else if preset.quality_percent >= 25 {
+        (96u16, 5u8)
+    } else {
+        (64u16, 5u8)
+    };
+
+    if let Some(mb) = preset.max_size_mb.filter(|v| v.is_finite() && *v > 0.0) {
+        if media.duration_secs > 0.1 {
+            let bytes_per_sec = (mb as f64 * 1_048_576.0) / media.duration_secs;
+            if bytes_per_sec < 120_000.0 {
+                fps = fps.min(8);
+                max_dim = max_dim.min(320);
+                max_colors = max_colors.min(64);
+            } else if bytes_per_sec < 280_000.0 {
+                fps = fps.min(10);
+                max_dim = max_dim.min(480);
+                max_colors = max_colors.min(96);
+            } else if bytes_per_sec < 550_000.0 {
+                fps = fps.min(12);
+                max_dim = max_dim.min(600);
+                max_colors = max_colors.min(128);
+            }
+        }
+    }
+
+    let palette_fps = if media.duration_secs > 10.0 {
+        fps.min(5).max(2)
+    } else {
+        fps
+    };
+    let stats_mode = if force_cpu { "full" } else { "diff" };
+    let rot_prefix = match preset.rotation {
+        Rotation::None => String::new(),
+        Rotation::Deg90 => "transpose=1,".into(),
+        Rotation::Deg180 => "transpose=2,transpose=2,".into(),
+        Rotation::Deg270 => "transpose=2,".into(),
+    };
+
+    let push_hwaccel = |args: &mut Vec<String>| {
+        if let Some(ref hw) = hw_dec {
+            args.extend(["-hwaccel".into(), hw.hwaccel.into()]);
+            if hw.hwaccel == "vaapi" {
+                if let Some(ref dev) = hw.device_path {
+                    args.extend(["-hwaccel_device".into(), dev.clone()]);
+                }
+            }
+        }
+    };
+
+    let scale_p1 = build_gif_scale_expr(preset, max_dim, "bilinear");
+    let scale_p2 = build_gif_scale_expr(preset, max_dim, "lanczos");
+
+    let mut pass1_args = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+    ];
+    push_hwaccel(&mut pass1_args);
+    pass1_args.extend([
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-vf".into(),
+        format!(
+            "{rot_prefix}fps={palette_fps},{scale_p1},palettegen=max_colors={max_colors}:stats_mode={stats_mode}"
+        ),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-update".into(),
+        "1".into(),
+        palette_path.to_string_lossy().into_owned(),
+    ]);
+
+    let mut pass2_args = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+    ];
+    push_hwaccel(&mut pass2_args);
+    pass2_args.extend([
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-i".into(),
+        palette_path.to_string_lossy().into_owned(),
+        "-filter_complex".into(),
+        format!(
+            "[0:v:0]{rot_prefix}fps={fps},{scale_p2}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale={bayer_scale}:diff_mode=rectangle[out]"
+        ),
+        "-map".into(),
+        "[out]".into(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-c:v".into(),
+        "gif".into(),
+        "-loop".into(),
+        "0".into(),
+        "-f".into(),
+        "gif".into(),
+        output.to_string_lossy().into_owned(),
+    ]);
+
+    let backend = match hw_dec {
+        Some(hw) => ConversionBackend::Gpu {
+            label: hw.label,
+            encoder: "gif-palette".into(),
+        },
+        None => ConversionBackend::Cpu {
+            encoder: "gif-palette".into(),
+        },
+    };
+
+    (backend, pass1_args, pass2_args)
 }
 
 fn build_video_filters(
@@ -916,18 +1327,9 @@ pub fn build_ffmpeg_args(
             }
         }
         VideoCodec::Gif => {
-            let fps = preset.target_fps.unwrap_or(15);
-            let mut scale_expr = if let Some(max_w) = preset.max_width {
-                format!("scale='min({max_w},iw)':-1:flags=lanczos")
-            } else if preset.scale_percent > 0 && preset.scale_percent < 100 {
-                let pct = preset.scale_percent;
-                format!("scale=trunc(iw*{pct}/100/2)*2:trunc(ih*{pct}/100/2)*2:flags=lanczos")
-            } else {
-                "scale='min(720,iw)':-1:flags=lanczos".into()
-            };
-            if let Some(max_h) = preset.max_height {
-                scale_expr = format!("scale=-2:'min({max_h},ih)':flags=lanczos");
-            }
+            let fps = preset.target_fps.unwrap_or(15).clamp(2, 30);
+            let max_dim = preset.max_width.unwrap_or(720);
+            let scale_expr = build_gif_scale_expr(preset, max_dim, "lanczos");
             let max_colors = if preset.quality_percent <= 45 { 96 } else { 256 };
             let rot_prefix = match preset.rotation {
                 Rotation::None => String::new(),
@@ -938,7 +1340,20 @@ pub fn build_ffmpeg_args(
             let vf = format!(
                 "{rot_prefix}fps={fps},{scale_expr},split[s0][s1];[s0]palettegen=max_colors={max_colors}:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
             );
-            args.extend(["-vf".into(), vf, "-loop".into(), "0".into()]);
+            args.extend([
+                "-map".into(),
+                "0:v:0".into(),
+                "-vf".into(),
+                vf,
+                "-sn".into(),
+                "-dn".into(),
+                "-c:v".into(),
+                "gif".into(),
+                "-loop".into(),
+                "0".into(),
+                "-f".into(),
+                "gif".into(),
+            ]);
             ConversionBackend::Cpu {
                 encoder: "gif-palette".into(),
             }
@@ -1922,5 +2337,162 @@ mod tests {
         assert!(std::fs::metadata(&ico_out).unwrap().len() > 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gif_two_pass_uses_gpu_decode_and_constant_ram_pipeline() {
+        let preset = default_presets()
+            .into_iter()
+            .find(|p| p.id == "to-gif")
+            .unwrap();
+        let media = MediaInfo {
+            duration_secs: 30.0,
+            format_name: "mp4".into(),
+            size_bytes: 20_000_000,
+            video: None,
+            audio: None,
+        };
+        let nvenc_gpu = GpuCapabilities {
+            cache_version: 2,
+            ffmpeg_signature: "test".into(),
+            gpu_name: Some("RTX 5060".into()),
+            driver_version: None,
+            primary_vendor: GpuVendor::Nvidia,
+            detected_gpus: Vec::new(),
+            encoders: vec![HardwareEncoder {
+                codec: VideoCodec::H264,
+                ffmpeg_name: "h264_nvenc".into(),
+                vendor: GpuVendor::Nvidia,
+                badge: "NVENC".into(),
+                device_path: None,
+            }],
+        };
+
+        let (backend, p1, p2) = build_gif_two_pass_args(
+            Path::new("clip.mp4"),
+            Path::new("pal.png"),
+            Path::new("clip.gif"),
+            &preset,
+            &media,
+            &nvenc_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+
+        assert!(matches!(backend, ConversionBackend::Gpu { ref label, .. } if label == "NVDEC + GIF"));
+        assert!(p1.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
+        assert!(p2.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
+        assert!(!p1.iter().any(|a| a == "-hwaccel_output_format"));
+        assert!(!p2.iter().any(|a| a == "-hwaccel_output_format"));
+        assert!(p1.iter().any(|a| a.contains("palettegen=max_colors=256:stats_mode=diff") && a.contains("fps=5")));
+        assert!(p2.iter().any(|a| a.contains("paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle")));
+        assert!(!p1.iter().any(|a| a.contains("split[s0][s1]")));
+        assert!(!p2.iter().any(|a| a.contains("split[s0][s1]")));
+        assert!(p2.windows(2).any(|w| w == ["-f", "gif"]));
+
+        // AMD/Intel selection on Windows picks d3d11va, CPU fallback omits hwaccel and uses stats_mode=full
+        let amd_gpu = GpuCapabilities {
+            cache_version: 2,
+            ffmpeg_signature: "test".into(),
+            gpu_name: Some("Radeon RX 7800 XT".into()),
+            driver_version: None,
+            primary_vendor: GpuVendor::Amd,
+            detected_gpus: Vec::new(),
+            encoders: vec![HardwareEncoder {
+                codec: VideoCodec::H264,
+                ffmpeg_name: "h264_amf".into(),
+                vendor: GpuVendor::Amd,
+                badge: "AMD AMF".into(),
+                device_path: None,
+            }],
+        };
+        let (amd_backend, amd_p1, _) = build_gif_two_pass_args(
+            Path::new("clip.mp4"),
+            Path::new("pal.png"),
+            Path::new("clip.gif"),
+            &preset,
+            &media,
+            &amd_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(matches!(amd_backend, ConversionBackend::Gpu { .. }));
+        #[cfg(not(target_os = "linux"))]
+        assert!(amd_p1.windows(2).any(|w| w == ["-hwaccel", "d3d11va"]));
+
+        let (cpu_backend, cpu_p1, _) = build_gif_two_pass_args(
+            Path::new("clip.mp4"),
+            Path::new("pal.png"),
+            Path::new("clip.gif"),
+            &preset,
+            &media,
+            &nvenc_gpu,
+            true,
+            PreferredGpuVendor::Auto,
+            true,
+        );
+        assert!(matches!(cpu_backend, ConversionBackend::Cpu { .. }));
+        assert!(!cpu_p1.iter().any(|a| a == "-hwaccel"));
+        assert!(cpu_p1.iter().any(|a| a.contains("stats_mode=full")));
+    }
+
+    #[test]
+    fn gif_scale_percent_and_max_size_mb_take_effect() {
+        let gpu = GpuCapabilities {
+            cache_version: 2,
+            ffmpeg_signature: "test".into(),
+            gpu_name: None,
+            driver_version: None,
+            primary_vendor: GpuVendor::CpuOnly,
+            detected_gpus: Vec::new(),
+            encoders: vec![],
+        };
+        let scale_75 = default_presets()
+            .into_iter()
+            .find(|p| p.id == "scale-75-gif")
+            .unwrap();
+        assert_eq!(scale_75.scale_percent, 75);
+        assert_eq!(scale_75.max_width, None);
+
+        let media = MediaInfo {
+            duration_secs: 20.0,
+            format_name: "mp4".into(),
+            size_bytes: 10_000_000,
+            video: None,
+            audio: None,
+        };
+        let (_, _, p2) = build_gif_two_pass_args(
+            Path::new("clip.mp4"),
+            Path::new("pal.png"),
+            Path::new("clip_75p.gif"),
+            &scale_75,
+            &media,
+            &gpu,
+            false,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(p2.iter().any(|a| a.contains("iw*75/100/2")));
+
+        let mut capped = default_presets()
+            .into_iter()
+            .find(|p| p.id == "to-gif")
+            .unwrap();
+        capped.max_size_mb = Some(2.0);
+        let (_, cap_p1, cap_p2) = build_gif_two_pass_args(
+            Path::new("clip.mp4"),
+            Path::new("pal.png"),
+            Path::new("clip_cap.gif"),
+            &capped,
+            &media,
+            &gpu,
+            false,
+            PreferredGpuVendor::Auto,
+            false,
+        );
+        assert!(cap_p1.iter().any(|a| a.contains("max_colors=64")));
+        assert!(cap_p2.iter().any(|a| a.contains("fps=8") && a.contains("min(320,iw)")));
     }
 }

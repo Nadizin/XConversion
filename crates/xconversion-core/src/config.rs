@@ -1115,6 +1115,8 @@ impl PresetBuilder {
 
     fn scale(mut self, pct: u16) -> Self {
         self.0.scale_percent = pct;
+        self.0.max_width = None;
+        self.0.max_height = None;
         self.0.allow_remux = false;
         self
     }

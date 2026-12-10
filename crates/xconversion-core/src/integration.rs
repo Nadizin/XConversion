@@ -168,10 +168,20 @@ mod windows_impl {
             let (inproc, _) = clsid_key.create_subkey("InprocServer32")?;
             inproc.set_value("", &dll.to_string_lossy().to_string())?;
             inproc.set_value("ThreadingModel", &"Apartment")?;
-            msg.push_str(&format!(
-                "\nCOM DLL nativa registrada ({}). Para ativar no topo do menu moderno do Windows 11, execute o instalador Sparse MSIX incluso.",
-                dll.display()
-            ));
+
+            // 3. Automatically try registering Windows 11 Modern Top-Level Context Menu via Sparse AppxManifest
+            if let Some(dir) = app_exe.parent() {
+                let manifest = dir.join("AppxManifest.xml");
+                if manifest.exists() && try_register_sparse_package(&manifest, dir) {
+                    msg.push_str(
+                        "\nMenu moderno do Windows 11 (primeiro nivel) registrado com sucesso!",
+                    );
+                } else {
+                    msg.push_str(
+                        "\nCOM DLL nativa registrada. (Para o menu moderno no primeiro clique do Windows 11 sem certificado da Store, ative 'Modo de Desenvolvedor' nas Configuracoes do Windows e clique em Registrar novamente.)",
+                    );
+                }
+            }
         }
 
         Ok(msg)
@@ -187,7 +197,50 @@ mod windows_impl {
             let _ = hkcu.delete_subkey_all(&base_key_path);
         }
         let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\CLSID\{SHELL_COM_CLSID}"));
-        Ok("Menu de contexto do XConversion removido do Registro.".into())
+        try_unregister_sparse_package();
+        Ok("Menu de contexto do XConversion removido do sistema.".into())
+    }
+
+    fn try_register_sparse_package(manifest: &Path, external_location: &Path) -> bool {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let script = format!(
+            "Add-AppxPackage -Register '{}' -ExternalLocation '{}' -ErrorAction Stop",
+            manifest.display().to_string().replace('\'', "''"),
+            external_location.display().to_string().replace('\'', "''"),
+        );
+
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn try_unregister_sparse_package() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Get-AppxPackage -Name 'XConversion.ShellExtension' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     }
 
     fn find_shell_dll(app_exe: &Path) -> Option<PathBuf> {

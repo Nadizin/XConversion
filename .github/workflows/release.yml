@@ -15,23 +15,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Run Windows tests
+        run: cargo test --workspace
       - name: Build Windows release binaries + COM Shell DLL
         run: cargo build --release --workspace
-      - name: Package Windows bundle
+      - name: Build native Windows Setup.exe (Inno Setup 6)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+          $version = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "0.1.2" }
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$version" "/DBinDir=..\..\target\release" "/DOutDir=..\..\dist" "packaging\windows\XConversion.iss"
+          Copy-Item "dist\XConversion-Setup-$version.exe" "XConversion-Setup-windows-x86_64.exe"
+      - name: Package Windows portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/windows/Assets | Out-Null
           Copy-Item target/release/xconversion.exe dist/windows/
           Copy-Item target/release/xconversion-cli.exe dist/windows/
           Copy-Item target/release/xconversion_shell.dll dist/windows/
           Copy-Item packaging/windows/AppxManifest.xml dist/windows/
-          Copy-Item packaging/windows/install-windows.ps1 dist/windows/
+          Copy-Item packaging/assets/*.png dist/windows/Assets/
           Copy-Item README.md dist/windows/
-          Compress-Archive -Path dist/windows/* -DestinationPath XConversion-windows-x86_64.zip -Force
+          Compress-Archive -Path dist/windows/* -DestinationPath XConversion-windows-x86_64-portable.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           name: XConversion-windows-x86_64
-          path: XConversion-windows-x86_64.zip
+          path: |
+            XConversion-Setup-windows-x86_64.exe
+            XConversion-windows-x86_64-portable.zip
 
   build-linux:
     runs-on: ubuntu-latest
@@ -73,5 +87,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            artifacts/XConversion-windows-x86_64/XConversion-windows-x86_64.zip
+            artifacts/XConversion-windows-x86_64/XConversion-Setup-windows-x86_64.exe
+            artifacts/XConversion-windows-x86_64/XConversion-windows-x86_64-portable.zip
             artifacts/XConversion-linux-x86_64/XConversion-linux-x86_64.tar.gz

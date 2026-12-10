@@ -32,10 +32,10 @@ Conversor universal de arquivos **100% em Rust** inspirado na praticidade instan
 ## Instalação Rápida
 
 ### Windows 11 / 10
-1. Baixe `XConversion-windows-x86_64.zip` na aba **Releases**.
-2. Extraia e execute `install-windows.ps1` (ou abra `xconversion.exe` → aba **Menu Direito** → **Registrar Menu**).
-3. Clique com o botão direito em qualquer vídeo/áudio → **XConversion**.
-   - *Dica Windows 11:* com o **Modo de Desenvolvedor** ativo, o `install-windows.ps1` registra também o **Sparse MSIX Package** para o submenu aparecer direto no topo do menu moderno do Windows 11.
+1. Baixe **`XConversion-Setup-windows-x86_64.exe`** na aba **Releases**.
+2. Dê dois cliques e avance (**Instalar**) — o setup instala como um programa nativo do Windows (com ícone próprio, Menu Iniciar, *Aplicativos Instalados* e desinstalador limpo) e **já registra automaticamente o menu do botão direito**.
+3. Clique com o botão direito em qualquer vídeo ou áudio → **XConversion**.
+   - *Dica Windows 11:* com o **Modo de Desenvolvedor** ativo nas Configurações do Windows, o instalador também registra automaticamente o **Sparse MSIX Package** para o submenu aparecer direto no primeiro clique do menu moderno do Windows 11 (além do menu clássico que já funciona automaticamente).
 
 ### Linux
 1. Baixe `XConversion-linux-x86_64.tar.gz` na aba **Releases**.

@@ -455,20 +455,21 @@ async fn execute_single_job(
         return;
     }
 
-    // 2b. Rust-decoded-only images (SVG, PDF, RAW, QOI) -> AVIF via temp PNG + FFmpeg
+    // 2b. Rust-decoded-only images (SVG, PDF, RAW, QOI) -> AVIF or GIF via temp PNG + FFmpeg
     let mut _rust_img_guard: Option<TempFileGuard> = None;
-    let effective_input: PathBuf = if job.preset.category == "Image"
-        && job.preset.output_format == OutputFormat::Avif
-        && matches!(
-            job.input
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "svg" | "pdf" | "arw" | "cr2" | "nef" | "raf" | "dng" | "dns" | "qoi"
-        ) {
-        let tmp_png = unique_temp_path("xconv_avif", job.id, "png");
+    let effective_input: PathBuf = if matches!(
+        job.preset.output_format,
+        OutputFormat::Avif | OutputFormat::Gif
+    ) && matches!(
+        job.input
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "svg" | "pdf" | "arw" | "cr2" | "nef" | "raf" | "dng" | "dns" | "qoi"
+    ) {
+        let tmp_png = unique_temp_path("xconv_img", job.id, "png");
         let inp = job.input.clone();
         let tmp_clone = tmp_png.clone();
         let decode_res = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -513,7 +514,7 @@ async fn execute_single_job(
         let _palette_guard = TempFileGuard(palette_path.clone());
 
         let (primary_backend, pass1_args, pass2_args) = build_gif_two_pass_args(
-            &job.input,
+            &effective_input,
             &palette_path,
             &output,
             &job.preset,
@@ -581,7 +582,7 @@ async fn execute_single_job(
                     }
 
                     let (cpu_backend_raw, cpu_p1, cpu_p2) = build_gif_two_pass_args(
-                        &job.input,
+                        &effective_input,
                         &palette_path,
                         &output,
                         &job.preset,
@@ -1180,7 +1181,26 @@ pub fn build_gif_two_pass_args(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let hw_dec = if !force_cpu && prefer_gpu && input_ext != "gif" {
+    let is_static_or_gif_image = matches!(
+        input_ext.as_str(),
+        "gif"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "jfif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "tga"
+            | "exr"
+            | "dds"
+            | "psd"
+            | "avif"
+            | "heic"
+    );
+    let hw_dec = if !force_cpu && prefer_gpu && !is_static_or_gif_image {
         gpu.best_hwaccel_for_decode(preferred_gpu)
     } else {
         None

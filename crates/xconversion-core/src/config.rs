@@ -761,7 +761,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_version: 4,
+            config_version: 6,
             prefer_gpu: true,
             preferred_gpu_vendor: PreferredGpuVendor::Auto,
             prefer_managed_ffmpeg: true,
@@ -784,10 +784,10 @@ impl AppConfig {
                 .with_context(|| format!("Falha ao ler configuracao em {}", path.display()))?;
             match toml::from_str::<Self>(&raw) {
                 Ok(mut cfg) => {
-                    if cfg.config_version < 4 {
+                    if cfg.config_version < 6 {
                         if cfg.config_version < 2 {
                             tracing::info!(
-                                "Migrando config v{} -> v4 (presets padrao estilo FileConverter + novos formatos de entrada)",
+                                "Migrando config v{} -> v6 (presets padrao estilo FileConverter + imagem -> GIF)",
                                 cfg.config_version
                             );
                             cfg.presets = default_presets();
@@ -798,7 +798,7 @@ impl AppConfig {
                         } else {
                             if cfg.config_version == 2 {
                                 tracing::info!(
-                                    "Migrando config v2 -> v4 (subpasta Alto/Medio/Baixo + novos formatos de entrada)"
+                                    "Migrando config v2 -> v6 (subpasta Alto/Medio/Baixo + novos formatos + imagem -> GIF)"
                                 );
                                 let tiered = low_quality_mp4_presets();
                                 if let Some(pos) = cfg.presets.iter().position(|p| p.id == "to-mp4-low") {
@@ -814,14 +814,20 @@ impl AppConfig {
                                         cfg.presets.insert(insert_at + offset, preset);
                                     }
                                 }
-                            } else {
-                                tracing::info!(
-                                    "Migrando config v3 -> v4 (adicionando novos formatos de entrada: 3gpp/bik/rm/vob, ape/cda/m4b/oga, RAW/dds/exr/psd/pdf)"
-                                );
                             }
-                            merge_v4_input_extensions(&mut cfg.presets);
+                            if cfg.config_version < 4 {
+                                merge_v4_input_extensions(&mut cfg.presets);
+                            }
+                            if cfg.config_version < 5 {
+                                merge_v5_gif_image_inputs(&mut cfg.presets);
+                            }
+                            tracing::info!(
+                                "Migrando config v{} -> v6 (movendo To Gif para abaixo de To Png/Webp/Avif/Jpg)",
+                                cfg.config_version
+                            );
+                            reorder_gif_after_images(&mut cfg.presets);
                         }
-                        cfg.config_version = 4;
+                        cfg.config_version = 6;
                         let _ = cfg.save(paths);
                     }
                     return Ok(cfg);
@@ -840,7 +846,7 @@ impl AppConfig {
     }
 
     pub fn reset_presets(&mut self) {
-        self.config_version = 4;
+        self.config_version = 6;
         self.presets = default_presets();
         let active = self.installed_extras.clone();
         for pack in active {
@@ -952,6 +958,48 @@ fn merge_v4_input_extensions(presets: &mut [Preset]) {
             ),
             _ => {}
         }
+    }
+}
+
+fn merge_v5_gif_image_inputs(presets: &mut [Preset]) {
+    let imgs = image_inputs();
+    for p in presets.iter_mut() {
+        if p.output_format == OutputFormat::Gif {
+            for ext in &imgs {
+                if !p.input_extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                    p.input_extensions.push(ext.clone());
+                }
+            }
+        }
+    }
+}
+
+fn reorder_gif_after_images(presets: &mut Vec<Preset>) {
+    let gif_ids = ["to-gif", "to-gif-low"];
+    let mut extracted = Vec::new();
+    let mut i = 0;
+    while i < presets.len() {
+        if gif_ids.contains(&presets[i].id.as_str()) {
+            extracted.push(presets.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    if extracted.is_empty() {
+        return;
+    }
+    let anchor = presets
+        .iter()
+        .rposition(|p| {
+            matches!(
+                p.id.as_str(),
+                "to-png" | "to-webp" | "to-avif" | "to-jpg" | "to-jpg-low" | "to-ico" | "to-bmp" | "to-tiff"
+            )
+        })
+        .map(|idx| idx + 1)
+        .unwrap_or(presets.len());
+    for (offset, preset) in extracted.into_iter().enumerate() {
+        presets.insert(anchor + offset, preset);
     }
 }
 
@@ -1192,6 +1240,20 @@ impl PresetBuilder {
         self
     }
 
+    fn with_image_inputs(mut self) -> Self {
+        for ext in image_inputs() {
+            if !self
+                .0
+                .input_extensions
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&ext))
+            {
+                self.0.input_extensions.push(ext);
+            }
+        }
+        self
+    }
+
     fn build(self) -> Preset {
         self.0
     }
@@ -1240,19 +1302,7 @@ pub fn default_presets() -> Vec<Preset> {
             .audio_kbps(128)
             .build(),
         PresetBuilder::video("to-avi", "To Avi", OutputFormat::Avi).build(),
-        PresetBuilder::video("to-gif", "To Gif", OutputFormat::Gif).build(),
-        PresetBuilder::video("to-gif-low", "To Gif (low quality)", OutputFormat::Gif)
-            .quality(35)
-            .fps(10)
-            .max_width(480)
-            .template("(p)(f)_low")
-            .build(),
-        PresetBuilder::audio("to-ogg", "To Ogg", OutputFormat::Ogg, Some(192)).build(),
-        PresetBuilder::audio("to-flac", "To Flac", OutputFormat::Flac, None).build(),
-        PresetBuilder::audio("to-wav", "To Wav", OutputFormat::Wav, None).build(),
-        PresetBuilder::audio("to-mp3", "To Mp3", OutputFormat::Mp3, Some(320)).build(),
-        PresetBuilder::audio("to-aac", "To Aac", OutputFormat::Aac, Some(192)).build(),
-        // === Root Images (all enabled by default) ===
+        // === Root Images (before To Gif so image context menu shows PNG/WebP/AVIF/JPG first) ===
         PresetBuilder::image("to-png", "To Png", OutputFormat::Png).build(),
         PresetBuilder::image("to-webp", "To Webp", OutputFormat::Webp)
             .quality(85)
@@ -1270,6 +1320,22 @@ pub fn default_presets() -> Vec<Preset> {
         PresetBuilder::image("to-ico", "To Ico", OutputFormat::Ico).build(),
         PresetBuilder::image("to-bmp", "To Bmp", OutputFormat::Bmp).build(),
         PresetBuilder::image("to-tiff", "To Tiff", OutputFormat::Tiff).build(),
+        // === GIF (below main image formats, before Audio) ===
+        PresetBuilder::video("to-gif", "To Gif", OutputFormat::Gif)
+            .with_image_inputs()
+            .build(),
+        PresetBuilder::video("to-gif-low", "To Gif (low quality)", OutputFormat::Gif)
+            .with_image_inputs()
+            .quality(35)
+            .fps(10)
+            .max_width(480)
+            .template("(p)(f)_low")
+            .build(),
+        PresetBuilder::audio("to-ogg", "To Ogg", OutputFormat::Ogg, Some(192)).build(),
+        PresetBuilder::audio("to-flac", "To Flac", OutputFormat::Flac, None).build(),
+        PresetBuilder::audio("to-wav", "To Wav", OutputFormat::Wav, None).build(),
+        PresetBuilder::audio("to-mp3", "To Mp3", OutputFormat::Mp3, Some(320)).build(),
+        PresetBuilder::audio("to-aac", "To Aac", OutputFormat::Aac, Some(192)).build(),
         // === Subfolder: Scale 75% ===
         PresetBuilder::video("scale-75-mp4", "To Mp4", OutputFormat::Mp4)
             .folder("Scale 75%")
@@ -1282,6 +1348,7 @@ pub fn default_presets() -> Vec<Preset> {
             .template("(p)(f)_75p")
             .build(),
         PresetBuilder::video("scale-75-gif", "To Gif", OutputFormat::Gif)
+            .with_image_inputs()
             .folder("Scale 75%")
             .scale(75)
             .template("(p)(f)_75p")
@@ -1329,6 +1396,7 @@ pub fn default_presets() -> Vec<Preset> {
             .template("(p)(f)_25p")
             .build(),
         PresetBuilder::video("scale-25-gif", "To Gif", OutputFormat::Gif)
+            .with_image_inputs()
             .folder("Scale 25%")
             .scale(25)
             .template("(p)(f)_25p")

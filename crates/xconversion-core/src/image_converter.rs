@@ -337,6 +337,23 @@ mod tests {
                     .any(|p| p.id == "to-png"),
                 "Image preset should accept .{ext}"
             );
+            assert!(
+                cfg.matching_presets_for_extension(ext)
+                    .iter()
+                    .any(|p| p.id == "to-gif"),
+                "To Gif preset should accept .{ext}"
+            );
         }
+
+        let png_order: Vec<&str> = cfg
+            .matching_presets_for_extension("png")
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        let pos_png = png_order.iter().position(|&id| id == "to-png").unwrap();
+        let pos_webp = png_order.iter().position(|&id| id == "to-webp").unwrap();
+        let pos_avif = png_order.iter().position(|&id| id == "to-avif").unwrap();
+        let pos_gif = png_order.iter().position(|&id| id == "to-gif").unwrap();
+        assert!(pos_png < pos_gif && pos_webp < pos_gif && pos_avif < pos_gif);
     }
 }

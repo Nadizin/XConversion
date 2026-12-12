@@ -22,6 +22,9 @@ csv.workspace = true
 sevenz-rust.workspace = true
 image.workspace = true
 resvg.workspace = true
+rawloader.workspace = true
+imagepipe.workspace = true
+hayro.workspace = true
 trash.workspace = true
 
 [target.'cfg(unix)'.dependencies]

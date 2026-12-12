@@ -761,7 +761,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_version: 3,
+            config_version: 4,
             prefer_gpu: true,
             preferred_gpu_vendor: PreferredGpuVendor::Auto,
             prefer_managed_ffmpeg: true,
@@ -784,37 +784,44 @@ impl AppConfig {
                 .with_context(|| format!("Falha ao ler configuracao em {}", path.display()))?;
             match toml::from_str::<Self>(&raw) {
                 Ok(mut cfg) => {
-                    if cfg.config_version < 2 {
-                        tracing::info!(
-                            "Migrando config v{} -> v3 (presets padrao estilo FileConverter + Video/Audio/Imagem + low quality 3 niveis)",
-                            cfg.config_version
-                        );
-                        cfg.config_version = 3;
-                        cfg.presets = default_presets();
-                        let active = cfg.installed_extras.clone();
-                        for pack in active {
-                            cfg.activate_extra_pack(pack);
-                        }
-                        let _ = cfg.save(paths);
-                    } else if cfg.config_version == 2 {
-                        tracing::info!(
-                            "Migrando config v2 -> v3 (substituindo To Mp4 (low quality) por subpasta Alto/Medio/Baixo)"
-                        );
-                        cfg.config_version = 3;
-                        let tiered = low_quality_mp4_presets();
-                        if let Some(pos) = cfg.presets.iter().position(|p| p.id == "to-mp4-low") {
-                            cfg.presets.splice(pos..=pos, tiered);
-                        } else if !cfg.presets.iter().any(|p| p.id == "to-mp4-low-high") {
-                            let insert_at = cfg
-                                .presets
-                                .iter()
-                                .position(|p| p.id == "to-mp4")
-                                .map(|i| i + 1)
-                                .unwrap_or(cfg.presets.len());
-                            for (offset, preset) in tiered.into_iter().enumerate() {
-                                cfg.presets.insert(insert_at + offset, preset);
+                    if cfg.config_version < 4 {
+                        if cfg.config_version < 2 {
+                            tracing::info!(
+                                "Migrando config v{} -> v4 (presets padrao estilo FileConverter + novos formatos de entrada)",
+                                cfg.config_version
+                            );
+                            cfg.presets = default_presets();
+                            let active = cfg.installed_extras.clone();
+                            for pack in active {
+                                cfg.activate_extra_pack(pack);
                             }
+                        } else {
+                            if cfg.config_version == 2 {
+                                tracing::info!(
+                                    "Migrando config v2 -> v4 (subpasta Alto/Medio/Baixo + novos formatos de entrada)"
+                                );
+                                let tiered = low_quality_mp4_presets();
+                                if let Some(pos) = cfg.presets.iter().position(|p| p.id == "to-mp4-low") {
+                                    cfg.presets.splice(pos..=pos, tiered);
+                                } else if !cfg.presets.iter().any(|p| p.id == "to-mp4-low-high") {
+                                    let insert_at = cfg
+                                        .presets
+                                        .iter()
+                                        .position(|p| p.id == "to-mp4")
+                                        .map(|i| i + 1)
+                                        .unwrap_or(cfg.presets.len());
+                                    for (offset, preset) in tiered.into_iter().enumerate() {
+                                        cfg.presets.insert(insert_at + offset, preset);
+                                    }
+                                }
+                            } else {
+                                tracing::info!(
+                                    "Migrando config v3 -> v4 (adicionando novos formatos de entrada: 3gpp/bik/rm/vob, ape/cda/m4b/oga, RAW/dds/exr/psd/pdf)"
+                                );
+                            }
+                            merge_v4_input_extensions(&mut cfg.presets);
                         }
+                        cfg.config_version = 4;
                         let _ = cfg.save(paths);
                     }
                     return Ok(cfg);
@@ -833,7 +840,7 @@ impl AppConfig {
     }
 
     pub fn reset_presets(&mut self) {
-        self.config_version = 3;
+        self.config_version = 4;
         self.presets = default_presets();
         let active = self.installed_extras.clone();
         for pack in active {
@@ -883,22 +890,24 @@ pub fn all_known_input_groups() -> Vec<(&'static str, &'static [&'static str])> 
         (
             "Video",
             &[
-                "3gp", "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpg", "mpeg", "ogv", "ts", "mts",
-                "webm", "wmv",
+                "3gp", "3gpp", "avi", "bik", "flv", "m4v", "mkv", "mov", "mp4", "mpg", "mpeg",
+                "mts", "ogv", "rm", "ts", "vob", "webm", "wmv",
             ],
         ),
         ("Animated Image", &["gif"]),
         (
             "Audio",
             &[
-                "aac", "aiff", "alac", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma",
+                "aac", "aiff", "alac", "ape", "cda", "flac", "m4a", "m4b", "mp3", "oga", "ogg",
+                "opus", "wav", "wma",
             ],
         ),
         (
             "Image",
             &[
-                "avif", "bmp", "gif", "heic", "ico", "jfif", "jpeg", "jpg", "png", "qoi", "svg",
-                "tga", "tif", "tiff", "webp",
+                "arw", "avif", "bmp", "cr2", "dds", "dng", "dns", "exr", "gif", "heic", "ico",
+                "jfif", "jpeg", "jpg", "nef", "pdf", "png", "psd", "qoi", "raf", "svg", "tga",
+                "tif", "tiff", "webp",
             ],
         ),
         (
@@ -913,10 +922,43 @@ pub fn all_known_input_groups() -> Vec<(&'static str, &'static [&'static str])> 
     ]
 }
 
+fn merge_v4_input_extensions(presets: &mut [Preset]) {
+    let push_missing = |list: &mut Vec<String>, extras: &[&str]| {
+        for ext in extras {
+            if !list.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                list.push((*ext).to_string());
+            }
+        }
+    };
+    for p in presets.iter_mut() {
+        match p.category.as_str() {
+            "Video" => push_missing(&mut p.input_extensions, &["3gpp", "bik", "rm", "vob"]),
+            "Audio" => push_missing(
+                &mut p.input_extensions,
+                &["3gpp", "bik", "rm", "vob", "ape", "cda", "m4b", "oga"],
+            ),
+            "Image" => push_missing(
+                &mut p.input_extensions,
+                &[
+                    "arw", "cr2", "dds", "dng", "dns", "exr", "nef", "pdf", "psd", "raf",
+                ],
+            ),
+            "Document" if p.id == "extra-to-pdf" => push_missing(
+                &mut p.input_extensions,
+                &[
+                    "arw", "avif", "cr2", "dds", "dng", "dns", "exr", "gif", "heic", "ico",
+                    "jfif", "nef", "psd", "qoi", "raf", "svg", "tga", "tif", "tiff",
+                ],
+            ),
+            _ => {}
+        }
+    }
+}
+
 fn video_inputs() -> Vec<String> {
     [
-        "3gp", "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpg", "mpeg", "ogv", "ts", "mts",
-        "webm", "wmv", "gif",
+        "3gp", "3gpp", "avi", "bik", "flv", "gif", "m4v", "mkv", "mov", "mp4", "mpg", "mpeg",
+        "mts", "ogv", "rm", "ts", "vob", "webm", "wmv",
     ]
     .into_iter()
     .map(String::from)
@@ -925,7 +967,8 @@ fn video_inputs() -> Vec<String> {
 
 fn audio_inputs() -> Vec<String> {
     [
-        "aac", "aiff", "alac", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma",
+        "aac", "aiff", "alac", "ape", "cda", "flac", "m4a", "m4b", "mp3", "oga", "ogg", "opus",
+        "wav", "wma",
     ]
     .into_iter()
     .map(String::from)
@@ -940,8 +983,9 @@ fn audio_and_video_inputs() -> Vec<String> {
 
 fn image_inputs() -> Vec<String> {
     [
-        "avif", "bmp", "gif", "heic", "ico", "jfif", "jpeg", "jpg", "png", "qoi", "svg", "tga",
-        "tif", "tiff", "webp",
+        "arw", "avif", "bmp", "cr2", "dds", "dng", "dns", "exr", "gif", "heic", "ico", "jfif",
+        "jpeg", "jpg", "nef", "pdf", "png", "psd", "qoi", "raf", "svg", "tga", "tif", "tiff",
+        "webp",
     ]
     .into_iter()
     .map(String::from)
@@ -1412,7 +1456,9 @@ pub fn extra_pack_presets(pack: ExtraPackId) -> Vec<Preset> {
         ExtraPackId::OfficePdf => {
             let pdf_inputs: Vec<String> = [
                 "docx", "doc", "xlsx", "xls", "pptx", "ppt", "odt", "ods", "odp", "rtf", "txt",
-                "html", "png", "jpg", "jpeg", "webp", "bmp",
+                "html", "arw", "avif", "bmp", "cr2", "dds", "dng", "dns", "exr", "gif", "heic",
+                "ico", "jfif", "jpeg", "jpg", "nef", "png", "psd", "qoi", "raf", "svg", "tga",
+                "tif", "tiff", "webp",
             ]
             .into_iter()
             .map(String::from)

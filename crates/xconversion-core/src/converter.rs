@@ -18,7 +18,10 @@ use crate::extra_converters::{
 };
 use crate::extras::ExtrasManager;
 use crate::gpu::{GpuCapabilities, GpuVendor};
-use crate::image_converter::{can_convert_natively, can_decode_natively, convert_image_native};
+use crate::image_converter::{
+    can_convert_natively, can_decode_natively, convert_image_native, decode_image,
+    is_ffmpeg_image_ext,
+};
 use crate::paths::AppPaths;
 use crate::probe::{probe_media, MediaInfo};
 
@@ -147,7 +150,11 @@ impl ConversionManager {
     pub fn needs_ffmpeg(jobs: &[ConversionJob]) -> bool {
         jobs.iter().any(|j| {
             let cat = j.preset.category.as_str();
-            if matches!(cat, "Data" | "Archive" | "Document") {
+            if cat == "Document" {
+                return j.preset.output_format == OutputFormat::Pdf
+                    && is_ffmpeg_image_ext(&j.input);
+            }
+            if matches!(cat, "Data" | "Archive") {
                 return false;
             }
             !can_convert_natively(&j.input, &j.preset)
@@ -232,6 +239,10 @@ async fn execute_single_job(
             ConversionBackend::NativeRust {
                 label: "RUST NATIVO".into(),
             }
+        } else if job.preset.output_format == OutputFormat::Pdf && is_ffmpeg_image_ext(&job.input) {
+            ConversionBackend::Cpu {
+                encoder: "ffmpeg-pdf".into(),
+            }
         } else if job.preset.engine == EngineKind::External("pandoc".into()) {
             ConversionBackend::ExternalTool {
                 label: "PANDOC".into(),
@@ -268,6 +279,18 @@ async fn execute_single_job(
                     if job.preset.output_format == OutputFormat::Pdf && can_decode_natively(&inp) {
                         let q = preset_clone.quality_percent;
                         tokio::task::spawn_blocking(move || convert_image_to_pdf_native(&inp, &out, q))
+                            .await
+                            .map_err(|e| anyhow!("Erro na thread PDF: {e}"))?
+                    } else if job.preset.output_format == OutputFormat::Pdf && is_ffmpeg_image_ext(&inp) {
+                        let ff = ffmpeg_path.ok_or_else(|| {
+                            anyhow!("Motor FFmpeg nao disponivel para decodificar {}.", inp.display())
+                        })?;
+                        let tmp_png = unique_temp_path("xconv_pdfimg", job.id, "png");
+                        let _tmp_guard = TempFileGuard(tmp_png.clone());
+                        decode_ffmpeg_image_to_png(ff, &inp, &tmp_png).await?;
+                        let q = preset_clone.quality_percent;
+                        let tmp_clone = tmp_png.clone();
+                        tokio::task::spawn_blocking(move || convert_image_to_pdf_native(&tmp_clone, &out, q))
                             .await
                             .map_err(|e| anyhow!("Erro na thread PDF: {e}"))?
                     } else if job.preset.engine == EngineKind::External("pandoc".into()) {
@@ -369,13 +392,114 @@ async fn execute_single_job(
         return;
     }
 
-    // 2. FFmpeg Pipeline (Video / Audio / AVIF / HEIC images)
+    // 2. FFmpeg Pipeline (Video / Audio / AVIF / HEIC / PSD images)
     let Some(ffmpeg_path) = ffmpeg_path else {
         let _ = tx.send(ConversionEvent::Failed {
             job_id: job.id,
             error: "Motor FFmpeg nao disponivel para este formato.".into(),
         });
         return;
+    };
+
+    // 2a. FFmpeg-decoded image (HEIC/AVIF/PSD) -> ICO (FFmpeg has no ICO encoder)
+    if job.preset.category == "Image"
+        && job.preset.output_format == OutputFormat::Ico
+        && is_ffmpeg_image_ext(&job.input)
+    {
+        let backend = ConversionBackend::Cpu {
+            encoder: "ffmpeg-ico".into(),
+        };
+        let _ = tx.send(ConversionEvent::Started {
+            job_id: job.id,
+            backend: backend.clone(),
+            duration_secs: 0.0,
+        });
+
+        let tmp_png = unique_temp_path("xconv_ico", job.id, "png");
+        let _tmp_guard = TempFileGuard(tmp_png.clone());
+        let res: Result<()> = async {
+            decode_ffmpeg_image_to_png(ffmpeg_path, &job.input, &tmp_png).await?;
+            let tmp_clone = tmp_png.clone();
+            let out = output.clone();
+            let preset_clone = job.preset.clone();
+            tokio::task::spawn_blocking(move || convert_image_native(&tmp_clone, &out, &preset_clone))
+                .await
+                .map_err(|e| anyhow!("Erro na thread ICO: {e}"))?
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                let output_size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                let _ = apply_post_action(&job.input, job.preset.post_action);
+                let _ = tx.send(ConversionEvent::Completed {
+                    job_id: job.id,
+                    result: ConversionResult {
+                        input: job.input,
+                        output,
+                        backend,
+                        elapsed_secs: started_at.elapsed().as_secs_f64(),
+                        input_size_bytes: input_size,
+                        output_size_bytes: output_size,
+                    },
+                });
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&output);
+                let _ = tx.send(ConversionEvent::Failed {
+                    job_id: job.id,
+                    error: format!("{err:#}"),
+                });
+            }
+        }
+        return;
+    }
+
+    // 2b. Rust-decoded-only images (SVG, PDF, RAW, QOI) -> AVIF via temp PNG + FFmpeg
+    let mut _rust_img_guard: Option<TempFileGuard> = None;
+    let effective_input: PathBuf = if job.preset.category == "Image"
+        && job.preset.output_format == OutputFormat::Avif
+        && matches!(
+            job.input
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "svg" | "pdf" | "arw" | "cr2" | "nef" | "raf" | "dng" | "dns" | "qoi"
+        ) {
+        let tmp_png = unique_temp_path("xconv_avif", job.id, "png");
+        let inp = job.input.clone();
+        let tmp_clone = tmp_png.clone();
+        let decode_res = tokio::task::spawn_blocking(move || -> Result<()> {
+            let img = decode_image(&inp)?;
+            img.save_with_format(&tmp_clone, image::ImageFormat::Png)
+                .with_context(|| "Falha ao preparar PNG temporario para AVIF".to_string())?;
+            Ok(())
+        })
+        .await;
+        match decode_res {
+            Ok(Ok(())) => {
+                _rust_img_guard = Some(TempFileGuard(tmp_png.clone()));
+                tmp_png
+            }
+            Ok(Err(err)) => {
+                let _ = tx.send(ConversionEvent::Failed {
+                    job_id: job.id,
+                    error: format!("{err:#}"),
+                });
+                return;
+            }
+            Err(err) => {
+                let _ = tx.send(ConversionEvent::Failed {
+                    job_id: job.id,
+                    error: format!("Erro na thread de decodificacao: {err}"),
+                });
+                return;
+            }
+        }
+    } else {
+        job.input.clone()
     };
 
     let media = if let Some(fp) = ffprobe_path {
@@ -550,7 +674,7 @@ async fn execute_single_job(
     }
 
     let (primary_backend, primary_args) = build_ffmpeg_args(
-        &job.input,
+        &effective_input,
         &output,
         &job.preset,
         &media,
@@ -711,17 +835,47 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn unique_temp_palette_path(job_id: usize) -> PathBuf {
+fn unique_temp_path(prefix: &str, job_id: usize, ext: &str) -> PathBuf {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!(
-        "xconv_pal_{}_{}_{}.png",
+        "{prefix}_{}_{}_{}.{ext}",
         std::process::id(),
         job_id,
         ts
     ))
+}
+
+fn unique_temp_palette_path(job_id: usize) -> PathBuf {
+    unique_temp_path("xconv_pal", job_id, "png")
+}
+
+async fn decode_ffmpeg_image_to_png(ffmpeg_path: &Path, input: &Path, out_png: &Path) -> Result<()> {
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-y", "-loglevel", "error", "-i"])
+        .arg(input)
+        .args(["-frames:v", "1"])
+        .arg(out_png)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .await
+        .with_context(|| format!("Falha ao executar FFmpeg para decodificar {}", input.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "FFmpeg nao conseguiu decodificar {}: {}",
+            input.display(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
 }
 
 async fn run_gif_two_pass(

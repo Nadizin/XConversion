@@ -279,14 +279,42 @@ async fn main() -> Result<()> {
                         println!("\n[#{job_id}] GPU falhou ({reason}) -> alternando para CPU...");
                     }
                     ConversionEvent::Completed { job_id, result } => {
-                        println!(
-                            "\n[#{job_id}] OK em {:.2}s [{}] -> {} ({} -> {})",
-                            result.elapsed_secs,
-                            result.backend.badge(),
-                            result.output.display(),
-                            format_bytes(result.input_size_bytes),
-                            format_bytes(result.output_size_bytes)
-                        );
+                        let count = result.output_count();
+                        if count > 1 {
+                            println!(
+                                "\n[#{job_id}] OK em {:.2}s [{}] -> {} paginas ({} -> {})",
+                                result.elapsed_secs,
+                                result.backend.badge(),
+                                count,
+                                format_bytes(result.input_size_bytes),
+                                format_bytes(result.output_size_bytes)
+                            );
+                            let all_outputs = std::iter::once(&result.output)
+                                .chain(result.extra_outputs.iter());
+                            for (idx, p) in all_outputs.take(10).enumerate() {
+                                println!("  [{}/{}] {}", idx + 1, count, p.display());
+                            }
+                            if count > 10 {
+                                println!(
+                                    "  ... e mais {} paginas (ultima: {})",
+                                    count - 10,
+                                    result
+                                        .extra_outputs
+                                        .last()
+                                        .unwrap_or(&result.output)
+                                        .display()
+                                );
+                            }
+                        } else {
+                            println!(
+                                "\n[#{job_id}] OK em {:.2}s [{}] -> {} ({} -> {})",
+                                result.elapsed_secs,
+                                result.backend.badge(),
+                                result.output.display(),
+                                format_bytes(result.input_size_bytes),
+                                format_bytes(result.output_size_bytes)
+                            );
+                        }
                     }
                     ConversionEvent::Failed { job_id, error } => {
                         eprintln!("\n[#{job_id}] ERRO: {error}");

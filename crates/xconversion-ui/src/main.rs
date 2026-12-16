@@ -66,6 +66,7 @@ enum JobPhase {
         elapsed_secs: f64,
         input_size: u64,
         output_size: u64,
+        output_count: usize,
     },
     Failed(String),
     Cancelled,
@@ -1033,12 +1034,15 @@ impl XConversionApp {
                     ));
                 }
                 ConversionEvent::Completed { job_id, result } => {
+                    let output_count = result.output_count();
                     if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+                        j.output = result.output;
                         j.backend = Some(result.backend);
                         j.phase = JobPhase::Completed {
                             elapsed_secs: result.elapsed_secs,
                             input_size: result.input_size_bytes,
                             output_size: result.output_size_bytes,
+                            output_count,
                         };
                     }
                 }
@@ -2165,8 +2169,8 @@ impl XConversionApp {
             .map(|b| b.badge())
             .unwrap_or_else(|| "FILA".into());
 
-        let (pct, meta, status_color, is_done) = match &job.phase {
-            JobPhase::Queued => (0.0, "Aguardando na fila...".into(), theme::TEXT_MUTED, false),
+        let (pct, meta, status_color, is_done, extra_pages_label) = match &job.phase {
+            JobPhase::Queued => (0.0, "Aguardando na fila...".into(), theme::TEXT_MUTED, false, None),
             JobPhase::Running(m) => {
                 let eta = m
                     .eta_secs
@@ -2180,25 +2184,40 @@ impl XConversionApp {
                 } else {
                     format!("{:.1}% • {:.1}x • ETA {}", m.percent, m.speed_x, eta)
                 };
-                (m.percent, info, theme::TEXT_PRIMARY, false)
+                (m.percent, info, theme::TEXT_PRIMARY, false, None)
             }
             JobPhase::Completed {
                 elapsed_secs,
                 input_size,
                 output_size,
-            } => (
-                100.0,
-                format!(
-                    "Concluido em {:.2}s • {} -> {}",
-                    elapsed_secs,
-                    format_bytes(*input_size),
-                    format_bytes(*output_size)
-                ),
-                theme::ACCENT_OK,
-                true,
-            ),
-            JobPhase::Failed(err) => (0.0, format!("Erro: {err}"), theme::ACCENT_ERR, false),
-            JobPhase::Cancelled => (0.0, "Cancelado".into(), theme::ACCENT_WARN, false),
+                output_count,
+            } => {
+                let meta_str = if *output_count > 1 {
+                    format!(
+                        "Concluido em {:.2}s • {} paginas • {} -> {}",
+                        elapsed_secs,
+                        output_count,
+                        format_bytes(*input_size),
+                        format_bytes(*output_size)
+                    )
+                } else {
+                    format!(
+                        "Concluido em {:.2}s • {} -> {}",
+                        elapsed_secs,
+                        format_bytes(*input_size),
+                        format_bytes(*output_size)
+                    )
+                };
+                let extra = (*output_count > 1).then_some(*output_count - 1);
+                (100.0, meta_str, theme::ACCENT_OK, true, extra)
+            }
+            JobPhase::Failed(err) => (0.0, format!("Erro: {err}"), theme::ACCENT_ERR, false, None),
+            JobPhase::Cancelled => (0.0, "Cancelado".into(), theme::ACCENT_WARN, false, None),
+        };
+
+        let out_subtitle = match extra_pages_label {
+            Some(extra) => format!("-> {out_name} (+{extra} paginas) ({})", job.preset_name),
+            None => format!("-> {out_name} ({})", job.preset_name),
         };
 
         let bar_style = if is_done {
@@ -2212,7 +2231,7 @@ impl XConversionApp {
                 row![
                     column![
                         text(in_name).size(13).color(theme::TEXT_PRIMARY),
-                        text(format!("-> {out_name} ({})", job.preset_name))
+                        text(out_subtitle)
                             .size(11)
                             .color(theme::TEXT_MUTED),
                     ]

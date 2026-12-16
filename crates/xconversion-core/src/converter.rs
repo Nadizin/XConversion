@@ -19,8 +19,8 @@ use crate::extra_converters::{
 use crate::extras::ExtrasManager;
 use crate::gpu::{GpuCapabilities, GpuVendor};
 use crate::image_converter::{
-    can_convert_natively, can_decode_natively, convert_image_native, decode_image,
-    is_ffmpeg_image_ext,
+    can_convert_natively, can_decode_natively, convert_image_native, convert_pdf_to_images_native,
+    decode_image, decode_pdf_page_from_bytes, is_ffmpeg_image_ext, is_pdf_path, load_pdf_bytes,
 };
 use crate::paths::AppPaths;
 use crate::probe::{probe_media, MediaInfo};
@@ -100,10 +100,17 @@ pub enum ConversionEvent {
 pub struct ConversionResult {
     pub input: PathBuf,
     pub output: PathBuf,
+    pub extra_outputs: Vec<PathBuf>,
     pub backend: ConversionBackend,
     pub elapsed_secs: f64,
     pub input_size_bytes: u64,
     pub output_size_bytes: u64,
+}
+
+impl ConversionResult {
+    pub fn output_count(&self) -> usize {
+        1 + self.extra_outputs.len()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -323,6 +330,7 @@ async fn execute_single_job(
                     result: ConversionResult {
                         input: job.input,
                         output,
+                        extra_outputs: Vec::new(),
                         backend,
                         elapsed_secs: started_at.elapsed().as_secs_f64(),
                         input_size_bytes: input_size,
@@ -341,7 +349,7 @@ async fn execute_single_job(
         return;
     }
 
-    // 1. Pure-Rust Instant Image Pipeline (PNG/JPG/WebP/ICO/BMP/TIFF/SVG)
+    // 1. Pure-Rust Instant Image Pipeline (PNG/JPG/WebP/ICO/BMP/TIFF/SVG/PDF)
     if can_convert_natively(&job.input, &job.preset) {
         let backend = ConversionBackend::NativeRust {
             label: "RUST NATIVO".into(),
@@ -351,6 +359,79 @@ async fn execute_single_job(
             backend: backend.clone(),
             duration_secs: 0.0,
         });
+
+        if is_pdf_path(&job.input) {
+            let inp = job.input.clone();
+            let preset_clone = job.preset.clone();
+            let overwrite = config.overwrite_existing;
+            let cancel_clone = Arc::clone(&cancel_flag);
+            let tx_prog = tx.clone();
+            let job_id = job.id;
+
+            let res = tokio::task::spawn_blocking(move || {
+                convert_pdf_to_images_native(&inp, &preset_clone, overwrite, &cancel_clone, |done, total| {
+                    let pct = if total > 0 {
+                        (done as f32 / total as f32) * 100.0
+                    } else {
+                        100.0
+                    };
+                    let _ = tx_prog.send(ConversionEvent::Progress {
+                        job_id,
+                        metrics: ProgressMetrics {
+                            percent: pct,
+                            ..Default::default()
+                        },
+                    });
+                })
+            })
+            .await;
+
+            match res {
+                Ok(Ok(Some(outputs))) if !outputs.is_empty() => {
+                    let output_size: u64 = outputs
+                        .iter()
+                        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                        .sum();
+                    let primary = outputs[0].clone();
+                    let extra_outputs = outputs[1..].to_vec();
+                    let _ = apply_post_action(&job.input, job.preset.post_action);
+                    let _ = tx.send(ConversionEvent::Completed {
+                        job_id: job.id,
+                        result: ConversionResult {
+                            input: job.input,
+                            output: primary,
+                            extra_outputs,
+                            backend,
+                            elapsed_secs: started_at.elapsed().as_secs_f64(),
+                            input_size_bytes: input_size,
+                            output_size_bytes: output_size,
+                        },
+                    });
+                }
+                Ok(Ok(Some(_))) => {
+                    let _ = tx.send(ConversionEvent::Failed {
+                        job_id: job.id,
+                        error: "PDF nao gerou nenhuma pagina.".into(),
+                    });
+                }
+                Ok(Ok(None)) => {
+                    let _ = tx.send(ConversionEvent::Cancelled { job_id: job.id });
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(ConversionEvent::Failed {
+                        job_id: job.id,
+                        error: format!("{err:#}"),
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(ConversionEvent::Failed {
+                        job_id: job.id,
+                        error: format!("Erro na thread de PDF: {join_err}"),
+                    });
+                }
+            }
+            return;
+        }
 
         let inp = job.input.clone();
         let out = output.clone();
@@ -367,6 +448,7 @@ async fn execute_single_job(
                     result: ConversionResult {
                         input: job.input,
                         output,
+                        extra_outputs: Vec::new(),
                         backend,
                         elapsed_secs: started_at.elapsed().as_secs_f64(),
                         input_size_bytes: input_size,
@@ -437,6 +519,7 @@ async fn execute_single_job(
                     result: ConversionResult {
                         input: job.input,
                         output,
+                        extra_outputs: Vec::new(),
                         backend,
                         elapsed_secs: started_at.elapsed().as_secs_f64(),
                         input_size_bytes: input_size,
@@ -456,6 +539,26 @@ async fn execute_single_job(
     }
 
     // 2b. Rust-decoded-only images (SVG, PDF, RAW, QOI) -> AVIF or GIF via temp PNG + FFmpeg
+    if is_pdf_path(&job.input)
+        && matches!(
+            job.preset.output_format,
+            OutputFormat::Avif | OutputFormat::Gif
+        )
+    {
+        execute_pdf_via_ffmpeg_job(
+            job,
+            ffmpeg_path,
+            gpu,
+            config,
+            tx,
+            cancel_flag,
+            started_at,
+            input_size,
+        )
+        .await;
+        return;
+    }
+
     let mut _rust_img_guard: Option<TempFileGuard> = None;
     let effective_input: PathBuf = if matches!(
         job.preset.output_format,
@@ -558,6 +661,7 @@ async fn execute_single_job(
                     result: ConversionResult {
                         input: job.input,
                         output,
+                        extra_outputs: Vec::new(),
                         backend: primary_backend,
                         elapsed_secs: started_at.elapsed().as_secs_f64(),
                         input_size_bytes: input_size,
@@ -639,6 +743,7 @@ async fn execute_single_job(
                                 result: ConversionResult {
                                     input: job.input,
                                     output,
+                                    extra_outputs: Vec::new(),
                                     backend: fallback_backend,
                                     elapsed_secs: started_at.elapsed().as_secs_f64(),
                                     input_size_bytes: input_size,
@@ -711,6 +816,7 @@ async fn execute_single_job(
                 result: ConversionResult {
                     input: job.input,
                     output,
+                    extra_outputs: Vec::new(),
                     backend: primary_backend,
                     elapsed_secs: started_at.elapsed().as_secs_f64(),
                     input_size_bytes: input_size,
@@ -738,7 +844,7 @@ async fn execute_single_job(
                 });
 
                 let (cpu_backend_raw, cpu_args) = build_ffmpeg_args(
-                    &job.input,
+                    &effective_input,
                     &output,
                     &job.preset,
                     &media,
@@ -782,6 +888,7 @@ async fn execute_single_job(
                             result: ConversionResult {
                                 input: job.input,
                                 output,
+                                extra_outputs: Vec::new(),
                                 backend: fallback_backend,
                                 elapsed_secs: started_at.elapsed().as_secs_f64(),
                                 input_size_bytes: input_size,
@@ -809,6 +916,370 @@ async fn execute_single_job(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_pdf_via_ffmpeg_job(
+    job: ConversionJob,
+    ffmpeg_path: &Path,
+    gpu: &GpuCapabilities,
+    config: &AppConfig,
+    tx: &mpsc::UnboundedSender<ConversionEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    started_at: std::time::Instant,
+    input_size: u64,
+) {
+    let inp_for_load = job.input.clone();
+    let load_res = tokio::task::spawn_blocking(move || load_pdf_bytes(&inp_for_load)).await;
+    let (pdf_bytes, total_pages) = match load_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            let _ = tx.send(ConversionEvent::Failed {
+                job_id: job.id,
+                error: format!("{err:#}"),
+            });
+            return;
+        }
+        Err(join_err) => {
+            let _ = tx.send(ConversionEvent::Failed {
+                job_id: job.id,
+                error: format!("Erro na thread de PDF: {join_err}"),
+            });
+            return;
+        }
+    };
+
+    let media = MediaInfo::default();
+    let dummy_path = Path::new("page.png");
+    let primary_backend = if job.preset.video_codec == VideoCodec::Gif {
+        build_gif_two_pass_args(
+            dummy_path,
+            dummy_path,
+            dummy_path,
+            &job.preset,
+            &media,
+            gpu,
+            config.prefer_gpu,
+            config.preferred_gpu_vendor,
+            false,
+        )
+        .0
+    } else {
+        build_ffmpeg_args(
+            dummy_path,
+            dummy_path,
+            &job.preset,
+            &media,
+            gpu,
+            config.prefer_gpu,
+            config.preferred_gpu_vendor,
+            false,
+        )
+        .0
+    };
+
+    let _ = tx.send(ConversionEvent::Started {
+        job_id: job.id,
+        backend: primary_backend.clone(),
+        duration_secs: 0.0,
+    });
+
+    let mut outputs: Vec<PathBuf> = Vec::with_capacity(total_pages);
+    let mut final_backend = primary_backend.clone();
+    let (noop_tx, _noop_rx) = mpsc::unbounded_channel();
+
+    for page_idx in 0..total_pages {
+        if cancel_flag.load(Ordering::Relaxed) {
+            for p in &outputs {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = tx.send(ConversionEvent::Cancelled { job_id: job.id });
+            return;
+        }
+
+        let page_output = resolve_page_output_path(
+            &job.input,
+            &job.preset,
+            page_idx + 1,
+            total_pages,
+            config.overwrite_existing,
+        );
+        if let Some(parent) = page_output.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let tmp_png = unique_temp_path("xconv_pdf", job.id, "png");
+        let _tmp_guard = TempFileGuard(tmp_png.clone());
+
+        let bytes_clone = Arc::clone(&pdf_bytes);
+        let inp_clone = job.input.clone();
+        let tmp_clone = tmp_png.clone();
+        let decode_res = tokio::task::spawn_blocking(move || -> Result<()> {
+            let img = decode_pdf_page_from_bytes(bytes_clone, page_idx, &inp_clone)?;
+            img.save_with_format(&tmp_clone, image::ImageFormat::Png)
+                .with_context(|| "Falha ao preparar PNG temporario para conversao".to_string())?;
+            Ok(())
+        })
+        .await;
+
+        match decode_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                for p in &outputs {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = tx.send(ConversionEvent::Failed {
+                    job_id: job.id,
+                    error: format!("Pagina {}/{}: {err:#}", page_idx + 1, total_pages),
+                });
+                return;
+            }
+            Err(join_err) => {
+                for p in &outputs {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = tx.send(ConversionEvent::Failed {
+                    job_id: job.id,
+                    error: format!("Erro na thread de decodificacao do PDF: {join_err}"),
+                });
+                return;
+            }
+        }
+
+        if job.preset.video_codec == VideoCodec::Gif {
+            let palette_path = unique_temp_palette_path(job.id);
+            let _palette_guard = TempFileGuard(palette_path.clone());
+            let (p_backend, pass1_args, pass2_args) = build_gif_two_pass_args(
+                &tmp_png,
+                &palette_path,
+                &page_output,
+                &job.preset,
+                &media,
+                gpu,
+                config.prefer_gpu,
+                config.preferred_gpu_vendor,
+                false,
+            );
+            match run_gif_two_pass(
+                job.id,
+                ffmpeg_path,
+                &pass1_args,
+                &pass2_args,
+                0.0,
+                &noop_tx,
+                Arc::clone(&cancel_flag),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(RunError::Cancelled) => {
+                    let _ = std::fs::remove_file(&page_output);
+                    for p in &outputs {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    let _ = tx.send(ConversionEvent::Cancelled { job_id: job.id });
+                    return;
+                }
+                Err(RunError::Failed(first_err)) => {
+                    let _ = std::fs::remove_file(&page_output);
+                    let _ = std::fs::remove_file(&palette_path);
+                    let (cpu_backend_raw, cpu_p1, cpu_p2) = build_gif_two_pass_args(
+                        &tmp_png,
+                        &palette_path,
+                        &page_output,
+                        &job.preset,
+                        &media,
+                        gpu,
+                        false,
+                        PreferredGpuVendor::Auto,
+                        true,
+                    );
+                    if matches!(p_backend, ConversionBackend::Gpu { .. }) {
+                        if let ConversionBackend::Cpu { encoder } = cpu_backend_raw {
+                            final_backend = ConversionBackend::CpuFallback {
+                                encoder,
+                                gpu_error: first_err.clone(),
+                            };
+                        }
+                    }
+                    match run_gif_two_pass(
+                        job.id,
+                        ffmpeg_path,
+                        &cpu_p1,
+                        &cpu_p2,
+                        0.0,
+                        &noop_tx,
+                        Arc::clone(&cancel_flag),
+                    )
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(RunError::Cancelled) => {
+                            let _ = std::fs::remove_file(&page_output);
+                            for p in &outputs {
+                                let _ = std::fs::remove_file(p);
+                            }
+                            let _ = tx.send(ConversionEvent::Cancelled { job_id: job.id });
+                            return;
+                        }
+                        Err(RunError::Failed(cpu_err)) => {
+                            let _ = std::fs::remove_file(&page_output);
+                            for p in &outputs {
+                                let _ = std::fs::remove_file(p);
+                            }
+                            let _ = tx.send(ConversionEvent::Failed {
+                                job_id: job.id,
+                                error: format!(
+                                    "Pagina {}/{}: {first_err}\n{cpu_err}",
+                                    page_idx + 1,
+                                    total_pages
+                                ),
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+        } else {
+            let (p_backend, primary_args) = build_ffmpeg_args(
+                &tmp_png,
+                &page_output,
+                &job.preset,
+                &media,
+                gpu,
+                config.prefer_gpu,
+                config.preferred_gpu_vendor,
+                false,
+            );
+            match run_ffmpeg_with_progress(
+                job.id,
+                ffmpeg_path,
+                &primary_args,
+                0.0,
+                &noop_tx,
+                Arc::clone(&cancel_flag),
+                0.0,
+                100.0,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(RunError::Cancelled) => {
+                    let _ = std::fs::remove_file(&page_output);
+                    for p in &outputs {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    let _ = tx.send(ConversionEvent::Cancelled { job_id: job.id });
+                    return;
+                }
+                Err(RunError::Failed(err)) => {
+                    let _ = std::fs::remove_file(&page_output);
+                    let can_fallback = matches!(
+                        p_backend,
+                        ConversionBackend::Gpu { .. } | ConversionBackend::Remux
+                    );
+                    if can_fallback && !cancel_flag.load(Ordering::Relaxed) {
+                        let (cpu_backend_raw, cpu_args) = build_ffmpeg_args(
+                            &tmp_png,
+                            &page_output,
+                            &job.preset,
+                            &media,
+                            gpu,
+                            false,
+                            PreferredGpuVendor::Auto,
+                            true,
+                        );
+                        if let ConversionBackend::Cpu { encoder } = cpu_backend_raw {
+                            final_backend = ConversionBackend::CpuFallback {
+                                encoder,
+                                gpu_error: err.clone(),
+                            };
+                        }
+                        if let Err(e2) = run_ffmpeg_with_progress(
+                            job.id,
+                            ffmpeg_path,
+                            &cpu_args,
+                            0.0,
+                            &noop_tx,
+                            Arc::clone(&cancel_flag),
+                            0.0,
+                            100.0,
+                        )
+                        .await
+                        {
+                            let _ = std::fs::remove_file(&page_output);
+                            for p in &outputs {
+                                let _ = std::fs::remove_file(p);
+                            }
+                            match e2 {
+                                RunError::Cancelled => {
+                                    let _ = tx.send(ConversionEvent::Cancelled { job_id: job.id });
+                                }
+                                RunError::Failed(cpu_err) => {
+                                    let _ = tx.send(ConversionEvent::Failed {
+                                        job_id: job.id,
+                                        error: format!(
+                                            "Pagina {}/{}: {err}\n{cpu_err}",
+                                            page_idx + 1,
+                                            total_pages
+                                        ),
+                                    });
+                                }
+                            }
+                            return;
+                        }
+                    } else {
+                        for p in &outputs {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        let _ = tx.send(ConversionEvent::Failed {
+                            job_id: job.id,
+                            error: format!("Pagina {}/{}: {err}", page_idx + 1, total_pages),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        outputs.push(page_output);
+        let pct = ((page_idx + 1) as f32 / total_pages as f32) * 100.0;
+        let _ = tx.send(ConversionEvent::Progress {
+            job_id: job.id,
+            metrics: ProgressMetrics {
+                percent: pct,
+                ..Default::default()
+            },
+        });
+    }
+
+    if outputs.is_empty() {
+        let _ = tx.send(ConversionEvent::Failed {
+            job_id: job.id,
+            error: "PDF nao gerou nenhuma pagina.".into(),
+        });
+        return;
+    }
+
+    let output_size: u64 = outputs
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    let primary = outputs[0].clone();
+    let extra_outputs = outputs[1..].to_vec();
+    let _ = apply_post_action(&job.input, job.preset.post_action);
+    let _ = tx.send(ConversionEvent::Completed {
+        job_id: job.id,
+        result: ConversionResult {
+            input: job.input,
+            output: primary,
+            extra_outputs,
+            backend: final_backend,
+            elapsed_secs: started_at.elapsed().as_secs_f64(),
+            input_size_bytes: input_size,
+            output_size_bytes: output_size,
+        },
+    });
 }
 
 pub fn apply_post_action(input: &Path, action: PostConversionAction) -> Result<()> {
@@ -1973,6 +2444,43 @@ pub fn resolve_output_path(input: &Path, preset: &Preset, overwrite: bool) -> Pa
         .unwrap_or("output");
     let ext = preset.output_extension.trim_start_matches('.');
 
+    resolve_unique_path(parent, stem, ext, input, overwrite)
+}
+
+/// Computes a safe output path for a specific page (`1..=total_pages`) of a multipage document.
+/// Single-page documents keep the standard filename; multi-page documents append
+/// ` - Pagina 01`, ` - Pagina 02`, ... (zero-padded to at least 2 digits, or more for >=100 pages).
+pub fn resolve_page_output_path(
+    input: &Path,
+    preset: &Preset,
+    page_1based: usize,
+    total_pages: usize,
+    overwrite: bool,
+) -> PathBuf {
+    if total_pages <= 1 {
+        return resolve_output_path(input, preset, overwrite);
+    }
+
+    let base_no_ext = render_template_base(input, preset);
+    let parent = base_no_ext.parent().unwrap_or_else(|| Path::new("."));
+    let stem = base_no_ext
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = preset.output_extension.trim_start_matches('.');
+
+    let width = total_pages.to_string().len().max(2);
+    let paged_stem = format!("{stem} - Pagina {page_1based:0width$}");
+    resolve_unique_path(parent, &paged_stem, ext, input, overwrite)
+}
+
+fn resolve_unique_path(
+    parent: &Path,
+    stem: &str,
+    ext: &str,
+    input: &Path,
+    overwrite: bool,
+) -> PathBuf {
     let base_candidate = parent.join(format!("{stem}.{ext}"));
     if overwrite && base_candidate != input {
         return base_candidate;
@@ -2668,5 +3176,48 @@ mod tests {
         );
         assert!(cap_p1.iter().any(|a| a.contains("max_colors=64")));
         assert!(cap_p2.iter().any(|a| a.contains("fps=8") && a.contains("min(320,iw)")));
+    }
+
+    #[test]
+    fn resolve_page_output_path_formats_padding_and_avoids_overwrite() {
+        let dir = std::env::temp_dir().join(format!("xconv_page_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let to_png = default_presets().into_iter().find(|p| p.id == "to-png").unwrap();
+        let pdf = dir.join("apostila.pdf");
+
+        // Single page -> plain filename
+        assert_eq!(
+            resolve_page_output_path(&pdf, &to_png, 1, 1, false),
+            dir.join("apostila.png")
+        );
+
+        // < 100 pages -> 2-digit zero padding
+        let p1 = resolve_page_output_path(&pdf, &to_png, 1, 12, false);
+        assert_eq!(p1, dir.join("apostila - Pagina 01.png"));
+        assert_eq!(
+            resolve_page_output_path(&pdf, &to_png, 12, 12, false),
+            dir.join("apostila - Pagina 12.png")
+        );
+
+        // >= 100 pages -> 3-digit zero padding
+        assert_eq!(
+            resolve_page_output_path(&pdf, &to_png, 5, 120, false),
+            dir.join("apostila - Pagina 005.png")
+        );
+
+        // Non-overwrite collision appends " (1)"
+        std::fs::write(&p1, b"existing").unwrap();
+        assert_eq!(
+            resolve_page_output_path(&pdf, &to_png, 1, 12, false),
+            dir.join("apostila - Pagina 01 (1).png")
+        );
+        assert_eq!(
+            resolve_page_output_path(&pdf, &to_png, 1, 12, true),
+            p1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

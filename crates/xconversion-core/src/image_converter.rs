@@ -3,10 +3,21 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage, Rgba, RgbaImage};
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::config::{OutputFormat, Preset, Rotation};
+use crate::converter::resolve_page_output_path;
+
+/// Returns true if the input path has a `.pdf` extension (case-insensitive).
+pub fn is_pdf_path(input: &Path) -> bool {
+    input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false)
+}
 
 /// Returns true if the input file extension can be decoded natively in Rust without FFmpeg.
 pub fn can_decode_natively(input: &Path) -> bool {
@@ -70,8 +81,16 @@ pub fn can_convert_natively(input: &Path, preset: &Preset) -> bool {
 }
 
 pub fn convert_image_native(input: &Path, output: &Path, preset: &Preset) -> Result<()> {
-    let mut img = decode_image(input)?;
+    let img = decode_image(input)?;
+    transform_and_save_image(img, output, preset)
+}
 
+/// Applies rotation, scaling, and encodes `img` to the target format in `preset`.
+pub(crate) fn transform_and_save_image(
+    mut img: DynamicImage,
+    output: &Path,
+    preset: &Preset,
+) -> Result<()> {
     // 1. Apply rotation
     img = match preset.rotation {
         Rotation::None => img,
@@ -192,28 +211,145 @@ fn decode_raw_camera(input: &Path) -> Result<DynamicImage> {
 }
 
 fn decode_pdf_first_page(input: &Path) -> Result<DynamicImage> {
+    decode_pdf_page_from_path(input, 0)
+}
+
+pub(crate) fn open_pdf(input: &Path) -> Result<hayro::hayro_syntax::Pdf> {
     let data = std::fs::read(input)
         .with_context(|| format!("Falha ao ler PDF {}", input.display()))?;
-    let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(data))
+    hayro::hayro_syntax::Pdf::new(Arc::new(data))
+        .map_err(|_| anyhow!("PDF invalido ou criptografado: {}", input.display()))
+}
+
+/// Reads PDF bytes once and returns `(bytes, total_pages)` for per-page decoding across async tasks.
+pub(crate) fn load_pdf_bytes(input: &Path) -> Result<(Arc<Vec<u8>>, usize)> {
+    let data = Arc::new(
+        std::fs::read(input).with_context(|| format!("Falha ao ler PDF {}", input.display()))?,
+    );
+    let pdf = hayro::hayro_syntax::Pdf::new(Arc::clone(&data))
         .map_err(|_| anyhow!("PDF invalido ou criptografado: {}", input.display()))?;
-    let pixmaps = hayro::render_pdf(
-        &pdf,
-        2.0,
-        hayro::hayro_interpret::InterpreterSettings::default(),
+    let count = pdf.pages().len();
+    if count == 0 {
+        return Err(anyhow!("PDF sem paginas renderizaveis: {}", input.display()));
+    }
+    Ok((data, count))
+}
+
+/// Decodes a single 0-based PDF page from pre-loaded PDF bytes.
+pub(crate) fn decode_pdf_page_from_bytes(
+    data: Arc<Vec<u8>>,
+    page_index: usize,
+    input_for_err: &Path,
+) -> Result<DynamicImage> {
+    let pdf = hayro::hayro_syntax::Pdf::new(data)
+        .map_err(|_| anyhow!("PDF invalido ou criptografado: {}", input_for_err.display()))?;
+    let cache = hayro::RenderCache::new();
+    decode_pdf_page_with_cache(&pdf, &cache, page_index, input_for_err)
+}
+
+/// Returns the total number of pages in a PDF file.
+pub fn pdf_page_count(input: &Path) -> Result<usize> {
+    let pdf = open_pdf(input)?;
+    let count = pdf.pages().len();
+    if count == 0 {
+        return Err(anyhow!("PDF sem paginas renderizaveis: {}", input.display()));
+    }
+    Ok(count)
+}
+
+/// Renders a single 0-based page from an already-parsed PDF document using a shared render cache.
+pub(crate) fn decode_pdf_page_with_cache<'a>(
+    pdf: &'a hayro::hayro_syntax::Pdf,
+    cache: &hayro::RenderCache<'a>,
+    page_index: usize,
+    input_for_err: &Path,
+) -> Result<DynamicImage> {
+    let pages = pdf.pages();
+    let page = pages.get(page_index).ok_or_else(|| {
+        anyhow!(
+            "Pagina {} fora do intervalo (total {}) em {}",
+            page_index + 1,
+            pages.len(),
+            input_for_err.display()
+        )
+    })?;
+    let pixmap = hayro::render(
+        page,
+        cache,
+        &hayro::hayro_interpret::InterpreterSettings::default(),
         &hayro::RenderSettings::default(),
-        Some(0..=0),
-    )
-    .ok_or_else(|| anyhow!("PDF sem paginas renderizaveis: {}", input.display()))?;
-    let pixmap = pixmaps
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("PDF vazio: {}", input.display()))?;
+        &hayro::PixmapSettings {
+            x_scale: 2.0,
+            y_scale: 2.0,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        },
+    );
     let w = pixmap.width() as u32;
     let h = pixmap.height() as u32;
     let rgba_raw: Vec<u8> = pixmap.data_as_u8_slice().to_vec();
     let rgba = RgbaImage::from_raw(w, h, rgba_raw)
         .ok_or_else(|| anyhow!("Falha ao converter pixels do PDF"))?;
     Ok(DynamicImage::ImageRgba8(rgba))
+}
+
+/// Renders a single 0-based page from a PDF file.
+pub fn decode_pdf_page_from_path(input: &Path, page_index: usize) -> Result<DynamicImage> {
+    let pdf = open_pdf(input)?;
+    if pdf.pages().is_empty() {
+        return Err(anyhow!("PDF sem paginas renderizaveis: {}", input.display()));
+    }
+    let cache = hayro::RenderCache::new();
+    decode_pdf_page_with_cache(&pdf, &cache, page_index, input)
+}
+
+/// Converts every page of a PDF into individual native image files sequentially.
+/// Returns `Ok(None)` if cancelled via `cancel_flag` (cleaning up any partial outputs).
+pub fn convert_pdf_to_images_native<F>(
+    input: &Path,
+    preset: &Preset,
+    overwrite: bool,
+    cancel_flag: &AtomicBool,
+    mut on_page_done: F,
+) -> Result<Option<Vec<PathBuf>>>
+where
+    F: FnMut(usize, usize),
+{
+    let pdf = open_pdf(input)?;
+    let total_pages = pdf.pages().len();
+    if total_pages == 0 {
+        return Err(anyhow!("PDF sem paginas renderizaveis: {}", input.display()));
+    }
+
+    let cache = hayro::RenderCache::new();
+    let mut outputs = Vec::with_capacity(total_pages);
+
+    for page_idx in 0..total_pages {
+        if cancel_flag.load(Ordering::Relaxed) {
+            for p in &outputs {
+                let _ = std::fs::remove_file(p);
+            }
+            return Ok(None);
+        }
+
+        let page_out = resolve_page_output_path(input, preset, page_idx + 1, total_pages, overwrite);
+        let res = (|| -> Result<()> {
+            let img = decode_pdf_page_with_cache(&pdf, &cache, page_idx, input)?;
+            transform_and_save_image(img, &page_out, preset)
+        })();
+
+        if let Err(err) = res {
+            let _ = std::fs::remove_file(&page_out);
+            for p in &outputs {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err.context(format!("Erro na pagina {} de {}", page_idx + 1, total_pages)));
+        }
+
+        outputs.push(page_out);
+        on_page_done(page_idx + 1, total_pages);
+    }
+
+    Ok(Some(outputs))
 }
 
 fn decode_svg(input: &Path) -> Result<DynamicImage> {
@@ -355,5 +491,139 @@ mod tests {
         let pos_avif = png_order.iter().position(|&id| id == "to-avif").unwrap();
         let pos_gif = png_order.iter().position(|&id| id == "to-gif").unwrap();
         assert!(pos_png < pos_gif && pos_webp < pos_gif && pos_avif < pos_gif);
+    }
+
+    fn build_test_multipage_pdf(num_pages: usize) -> Vec<u8> {
+        let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+        let total_objs = 2 + num_pages * 2;
+        let mut offsets = vec![0usize; total_objs + 1];
+
+        offsets[1] = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let kids: String = (0..num_pages)
+            .map(|i| format!("{} 0 R", 3 + i * 2))
+            .collect::<Vec<_>>()
+            .join(" ");
+        offsets[2] = pdf.len();
+        pdf.extend_from_slice(
+            format!("2 0 obj\n<< /Type /Pages /Count {num_pages} /Kids [{kids}] >>\nendobj\n")
+                .as_bytes(),
+        );
+
+        let colors = ["0.9 0.1 0.1", "0.1 0.8 0.2", "0.1 0.2 0.9"];
+        for i in 0..num_pages {
+            let page_id = 3 + i * 2;
+            let content_id = page_id + 1;
+
+            offsets[page_id] = pdf.len();
+            pdf.extend_from_slice(
+                format!(
+                    "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] /Contents {content_id} 0 R >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+
+            let color = colors[i % colors.len()];
+            let stream_body = format!("{color} rg 0 0 60 60 re f\n");
+            offsets[content_id] = pdf.len();
+            pdf.extend_from_slice(
+                format!(
+                    "{content_id} 0 obj\n<< /Length {} >>\nstream\n{stream_body}endstream\nendobj\n",
+                    stream_body.len()
+                )
+                .as_bytes(),
+            );
+        }
+
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", total_objs + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets.iter().skip(1) {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                total_objs + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn multipage_pdf_converts_all_pages_with_expected_names_and_single_page_keeps_plain_name() {
+        let dir = std::env::temp_dir().join(format!("xconv_multipage_pdf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let presets = default_presets();
+        let to_png = presets.iter().find(|p| p.id == "to-png").unwrap();
+        let to_jpg = presets.iter().find(|p| p.id == "to-jpg").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. 3-page PDF -> 3 PNGs and 3 JPGs
+        let pdf_3 = dir.join("relatorio.pdf");
+        std::fs::write(&pdf_3, build_test_multipage_pdf(3)).unwrap();
+        assert_eq!(pdf_page_count(&pdf_3).unwrap(), 3);
+
+        let mut progress_calls = Vec::new();
+        let png_outputs = convert_pdf_to_images_native(&pdf_3, to_png, true, &cancel, |done, total| {
+            progress_calls.push((done, total));
+        })
+        .unwrap()
+        .expect("should not cancel");
+
+        assert_eq!(progress_calls, vec![(1, 3), (2, 3), (3, 3)]);
+        assert_eq!(
+            png_outputs,
+            vec![
+                dir.join("relatorio - Pagina 01.png"),
+                dir.join("relatorio - Pagina 02.png"),
+                dir.join("relatorio - Pagina 03.png"),
+            ]
+        );
+        for out in &png_outputs {
+            assert!(out.exists(), "Missing {}", out.display());
+            let decoded = image::open(out).unwrap();
+            assert!(decoded.width() > 0 && decoded.height() > 0);
+        }
+
+        // Verify different pages actually rendered distinct colors
+        let p1_px = image::open(&png_outputs[0]).unwrap().to_rgb8().get_pixel(10, 10).0;
+        let p2_px = image::open(&png_outputs[1]).unwrap().to_rgb8().get_pixel(10, 10).0;
+        let p3_px = image::open(&png_outputs[2]).unwrap().to_rgb8().get_pixel(10, 10).0;
+        assert_ne!(p1_px, p2_px);
+        assert_ne!(p2_px, p3_px);
+
+        let jpg_outputs = convert_pdf_to_images_native(&pdf_3, to_jpg, true, &cancel, |_, _| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            jpg_outputs,
+            vec![
+                dir.join("relatorio - Pagina 01.jpg"),
+                dir.join("relatorio - Pagina 02.jpg"),
+                dir.join("relatorio - Pagina 03.jpg"),
+            ]
+        );
+        for out in &jpg_outputs {
+            assert!(out.exists());
+            let decoded = image::open(out).unwrap();
+            assert!(decoded.width() > 0 && decoded.height() > 0);
+        }
+
+        // 2. 1-page PDF -> plain name without "- Pagina 01"
+        let pdf_1 = dir.join("sample.pdf");
+        std::fs::write(&pdf_1, build_test_multipage_pdf(1)).unwrap();
+        assert_eq!(pdf_page_count(&pdf_1).unwrap(), 1);
+        let single_outputs = convert_pdf_to_images_native(&pdf_1, to_png, true, &cancel, |_, _| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!(single_outputs, vec![dir.join("sample.png")]);
+        assert!(single_outputs[0].exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

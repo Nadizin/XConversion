@@ -111,7 +111,7 @@ Projeto pessoal sem arquivo de licença definido no repositório. Consulte o aut
 
 ## Contato
 
-Daniel (Nadizin) - [GitHub](https://github.com/Nadizin)
+Nadizin - [GitHub](https://github.com/Nadizin)
 
 Link do Projeto: [https://github.com/Nadizin/XConversion](https://github.com/Nadizin/XConversion)
 

@@ -1,74 +1,127 @@
-# XConversion
+<a id="readme-top"></a>
 
-Conversor universal de arquivos **100% em Rust** inspirado na praticidade instantânea do **FileConverter** e na modularidade de motores sob demanda do **Filee** — feito para ser ultraleve, com **0 MB de memória em segundo plano**, tema **AMOLED preto e branco** e suporte real a GPUs modernas.
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![Rust][rust-shield]][rust-url]
 
-## Por que o XConversion existe?
+<br />
+<div align="center">
+  <a href="https://github.com/Nadizin/XConversion">
+    <img src="packaging/assets/icon_256.png" alt="Logo XConversion" width="80" height="80">
+  </a>
 
-1. **Zero processo em segundo plano:** diferente de apps residentes com bandeja/atalho global, nada fica aberto consumindo RAM. A extensão de menu de contexto só carrega sob demanda quando você clica com o botão direito e dispara o `xconversion`, que converte e fecha.
-2. **Aceleração Universal Multi-GPU (NVIDIA, AMD, Intel & Windows MF):**
-   - Baixa automaticamente sob demanda um **FFmpeg moderno (9.1+ no Windows / master GPL no Linux)** em vez de depender de binários antigos de 2023.
-   - **Detecção automática multi-GPU + probe real de 2 frames:**
-     - **NVIDIA (Windows & Linux):** `h264_nvenc`, `hevc_nvenc`, `av1_nvenc` (RTX 20/30/40/50 Blackwell, GTX 16+)
-     - **AMD Radeon (Windows & Linux):** `h264_amf`, `hevc_amf`, `av1_amf` (RX 500/5000/6000/7000/9000 & Ryzen iGPU) + `VAAPI` no Linux (`/dev/dri/renderD*`)
-     - **Intel (Windows & Linux):** `h264_qsv`, `hevc_qsv`, `av1_qsv`, `vp9_qsv` (Intel Arc A/B, Core Ultra, Iris Xe, UHD) + `VAAPI` no Linux
-     - **Windows MediaFoundation (Universal):** `h264_mf`, `hevc_mf` como aceleração de fallback em hardware para qualquer GPU WDDM compatível
-   - **Seletor de GPU Preferida:** na aba **Application**, você pode deixar em `Auto (Melhor GPU)` ou fixar `NVIDIA`, `AMD` ou `Intel` em sistemas híbridos/multi-GPU.
-   - Usa **`-progress pipe:1`** com drenagem assíncrona separada de `stdout` e `stderr`, eliminando deadlocks de buffer que congelavam a barra de progresso no meio.
-   - **Compatibilidade máxima H.264:** `To Mp4` e `To Mkv` garantem saída em **H.264 8-bit (`yuv420p`, profile `high`) + AAC + `+faststart`**, transcodificando automaticamente vídeos vindos em **H.265/HEVC**, **AV1**, **VP9** ou **10-bit** para máxima compatibilidade com qualquer app/player/editor.
-   - **Submenu & Presets completos estilo File Converter (Vídeo + Áudio + Imagem):**
-     - **Vídeo & Áudio:** `To Mkv`, `To Mp4`, **`To Mp4 (low quality) → [Alto, Medio, Baixo]`** (3 níveis de compressão editáveis + opção de **Limite de Tamanho Máximo (MB)** em qualquer preset de vídeo), `To Webm`, `To Ogv`, `To Avi`, `To Gif`, `To Gif (low quality)`, `To Ogg`, `To Flac`, `To Wav`, `To Mp3`, `To Aac`.
-     - **Imagens (100% nativo em Rust, instantâneo sem FFmpeg):** `To Png`, `To Webp`, `To Avif`, `To Jpg`, `To Jpg (low quality)`, `To Ico`, `To Bmp`, `To Tiff` (com entrada inclusive para `.svg`).
-     - **Subpastas organizadas:** `Scale 75%`, `Scale 50%`, `Scale 25%`, `Scale 720p`, `Scale 1080p`, `Rotate left`, `Rotate right` e `Configure presets...`.
-   - **Smart Remux seguro:** só faz `-c copy` instantâneo quando a entrada já é estritamente **H.264 8-bit + AAC/MP3** (e sem redução de qualidade/escala/rotação).
-   - **Extras & Codecs Sob Demanda (Opcional nas Configurações):** por padrão, mantém apenas Vídeo, Áudio e Imagem para não poluir seu menu. Na aba **Extras & Codecs** você pode baixar/ativar quando quiser:
-     - **Texto, Markdown & Documentos (Pandoc):** `MD`, `TXT`, `HTML`, `DOCX`, `EPUB`, `ODT`, `RTF`
-     - **Dados & Configurações (Rust Nativo):** `JSON`, `YAML`, `TOML`, `CSV`
-     - **Arquivos Compactados (Rust Nativo):** `ZIP`, `TAR.GZ`, `7Z`
-     - **Office & PDF:** Imagem → PDF nativo em Rust + documentos Office via LibreOffice (`PDF`, `DOCX`, `XLSX`, `PPTX`)
-   - **Fallback automático para CPU:** se qualquer vídeo/filtro incompatível falhar na GPU, o motor cai automaticamente para `libx264`/`libx265`/`libsvtav1` sem interromper seu lote.
-3. **Interface AMOLED Nativa (`iced` + `tiny-skia`):** abre instantaneamente (~30–50 ms), usa ~15–25 MB de RAM enquanto converte e não disputa contexto/VRAM da GPU com o NVENC.
-4. **Multiplataforma (Windows + Linux):**
-   - **Windows 11 / 10:** DLL COM nativa em Rust (`xconversion_shell.dll`, `IExplorerCommand`) para o menu moderno do Windows 11 + fallback clássico automático no Registro (`HKCU`, sem admin).
-   - **Linux:** integração nativa sem daemon para **KDE Dolphin** (ServiceMenu), **GNOME Nautilus** (Scripts) e **Cinnamon Nemo** (Actions), com suporte a **NVENC** e **VAAPI**.
+  <h3 align="center">XConversion</h3>
 
----
+  <p align="center">
+    Conversor universal de arquivos em Rust (Windows e Linux) com 0 MB em segundo plano e aceleração multi-GPU.
+    <br />
+    <a href="https://github.com/Nadizin/XConversion/releases"><strong>Baixar versão pronta »</strong></a>
+    <br />
+    <br />
+    <a href="https://github.com/Nadizin/XConversion/issues/new?labels=bug">Reportar Bug</a>
+    &middot;
+    <a href="https://github.com/Nadizin/XConversion/issues/new?labels=enhancement">Sugerir Melhoria</a>
+  </p>
+</div>
 
-## Estrutura do Projeto
+<details>
+  <summary>Índice</summary>
+  <ol>
+    <li>
+      <a href="#sobre-o-projeto">Sobre o Projeto</a>
+      <ul>
+        <li><a href="#feito-com">Feito Com</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#comecando">Começando</a>
+      <ul>
+        <li><a href="#pre-requisitos">Pré-requisitos</a></li>
+        <li><a href="#instalacao">Instalação</a></li>
+      </ul>
+    </li>
+    <li><a href="#uso">Uso</a></li>
+    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#licenca">Licença</a></li>
+    <li><a href="#contato">Contato</a></li>
+  </ol>
+</details>
 
-- `crates/xconversion-core`: presets TOML, detecção real de GPU, downloader sob demanda de FFmpeg, motor assíncrono de conversão + Smart Remux, e instalador de menu de contexto Windows/Linux.
-- `crates/xconversion-ui`: binário principal (`xconversion`) com interface AMOLED em `iced` (popup compacto ao converter via menu direito + painel completo de presets/GPU/sistema).
-- `crates/xconversion-shell`: DLL COM nativa (`xconversion_shell.dll`) para o menu moderno do Windows 11.
-- `crates/xconversion-cli`: CLI (`xconversion-cli`) para diagnósticos (`doctor`), scripts e automação.
+## Sobre o Projeto
 
----
+O **XConversion** é um conversor universal de arquivos escrito em **Rust**, com tema **AMOLED preto e branco** e foco em não gastar memória à toa: nenhum serviço fica residente na bandeja. A extensão do menu de contexto só carrega quando você clica com o botão direito em um arquivo, abre o `xconversion`, converte e fecha.
 
-## Instalação Rápida
+Destaques técnicos:
+- **Aceleração multi-GPU**: detecta automaticamente e testa 2 frames reais em **NVIDIA** (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`), **AMD Radeon** (`h264_amf`, `hevc_amf`, `av1_amf`, `VAAPI`), **Intel** (`h264_qsv`, `hevc_qsv`, `av1_qsv`, `vp9_qsv`, `VAAPI`) e **Windows MediaFoundation** (`h264_mf`, `hevc_mf`). Na aba **Application**, dá para deixar em `Auto (Melhor GPU)` ou fixar uma GPU específica.
+- **FFmpeg atualizado sob demanda**: baixa automaticamente um FFmpeg recente (9.1+ no Windows / master GPL no Linux) sem depender de binários antigos.
+- **Progresso sem travamentos**: usa `-progress pipe:1` com drenagem assíncrona separada de `stdout` e `stderr`, evitando bloqueios de buffer no meio da conversão.
+- **Saída compatível**: `To Mp4` e `To Mkv` geram H.264 8-bit (`yuv420p`, profile `high`) + AAC + `+faststart`.
 
-### Windows 11 / 10
-1. Baixe **`XConversion-Setup-windows-x86_64.exe`** na aba **Releases**.
-2. Dê dois cliques e avance (**Instalar**) — o setup instala como um programa nativo do Windows (com ícone próprio, Menu Iniciar, *Aplicativos Instalados* e desinstalador limpo) e **já registra automaticamente o menu do botão direito**.
-3. Clique com o botão direito em qualquer vídeo, áudio ou imagem → **XConversion**.
-   - *Dica Windows 11:* com o **Modo de Desenvolvedor** ativo nas Configurações do Windows, o instalador também registra automaticamente o **Sparse MSIX Package** para o submenu aparecer direto no primeiro clique do menu moderno do Windows 11 (além do menu clássico que já funciona automaticamente).
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
-### Linux
-1. Baixe `XConversion-linux-x86_64.tar.gz` na aba **Releases**.
-2. Extraia e rode:
-   ```bash
-   chmod +x install-linux.sh
-   ./install-linux.sh
-   ```
-3. O submenu **XConversion** ficará disponível no **Dolphin**, **Nautilus** e **Nemo**.
+### Feito Com
 
----
+* [![Rust][rust-shield]][rust-url]
+* [![FFmpeg][ffmpeg-shield]][ffmpeg-url]
 
-## Compilar localmente
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
+## Começando
+
+### Pré-requisitos
+
+- Windows (x64) ou Linux (x64).
+- Para compilar manualmente: Rust e Cargo instalados.
+
+### Instalação
+
+**Opção 1 — Baixar binário:**
+Pegue a versão mais recente na aba [Releases](https://github.com/Nadizin/XConversion/releases).
+
+**Opção 2 — Compilar do código-fonte:**
 ```bash
-cargo build --release --workspace
+git clone https://github.com/Nadizin/XConversion.git
+cd XConversion
+cargo build --release
 ```
 
-Para testar a GPU e baixar o motor FFmpeg via CLI:
-```bash
-cargo run --release -p xconversion-cli -- install-engine
-cargo run --release -p xconversion-cli -- doctor --reprobe
-```
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+## Uso
+
+Clique com o botão direito em qualquer mídia ou arquivo suportado pelo menu de contexto do sistema e escolha o formato de destino, ou abra o aplicativo diretamente para configurar presets e GPU preferida na aba **Application**.
+
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+## Roadmap
+
+- [x] Conversão sob demanda com 0 MB em segundo plano
+- [x] Detecção multi-GPU (NVIDIA, AMD, Intel e MediaFoundation)
+- [x] Suporte a Windows e Linux
+- [ ] Adicionar captura de tela da interface AMOLED
+
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+## Licença
+
+Projeto pessoal sem arquivo de licença definido no repositório. Consulte o autor antes de redistribuir.
+
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+## Contato
+
+Daniel (Nadizin) - [GitHub](https://github.com/Nadizin)
+
+Link do Projeto: [https://github.com/Nadizin/XConversion](https://github.com/Nadizin/XConversion)
+
+<p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[stars-shield]: https://img.shields.io/github/stars/Nadizin/XConversion.svg?style=for-the-badge
+[stars-url]: https://github.com/Nadizin/XConversion/stargazers
+[issues-shield]: https://img.shields.io/github/issues/Nadizin/XConversion.svg?style=for-the-badge
+[issues-url]: https://github.com/Nadizin/XConversion/issues
+[rust-shield]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
+[rust-url]: https://www.rust-lang.org/
+[ffmpeg-shield]: https://img.shields.io/badge/FFmpeg-007808?style=for-the-badge&logo=ffmpeg&logoColor=white
+[ffmpeg-url]: https://ffmpeg.org/

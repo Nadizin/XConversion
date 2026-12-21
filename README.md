@@ -41,7 +41,7 @@
       </ul>
     </li>
     <li><a href="#uso">Uso</a></li>
-    <li><a href="#roadmap">Roadmap</a></li>
+    <li><a href="#estrutura-do-projeto">Estrutura do Projeto</a></li>
     <li><a href="#licenca">Licença</a></li>
     <li><a href="#contato">Contato</a></li>
   </ol>
@@ -93,12 +93,13 @@ Clique com o botão direito em qualquer mídia ou arquivo suportado pelo menu de
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
-## Roadmap
+## Estrutura do Projeto
 
-- [x] Conversão sob demanda com 0 MB em segundo plano
-- [x] Detecção multi-GPU (NVIDIA, AMD, Intel e MediaFoundation)
-- [x] Suporte a Windows e Linux
-- [ ] Adicionar captura de tela da interface AMOLED
+```text
+├── crates/      # Workspace Rust com núcleo de conversão, UI e extensão de contexto
+├── packaging/   # Ícones, manifestos e scripts de empacotamento Windows/Linux
+└── Cargo.toml   # Definição do workspace Cargo
+```
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 

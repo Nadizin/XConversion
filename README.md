@@ -128,4 +128,4 @@ Link do Projeto: [https://github.com/Nadizin/XConversion](https://github.com/Nad
 [rust-url]: https://www.rust-lang.org/
 [ffmpeg-shield]: https://img.shields.io/badge/FFmpeg-007808?style=for-the-badge&logo=ffmpeg&logoColor=white
 [ffmpeg-url]: https://ffmpeg.org/
-[product-screenshot]: packaging/assets/screenshot.png
+[product-screenshot]: packaging/assets/screenshot-ui.png

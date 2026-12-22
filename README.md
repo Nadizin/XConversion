@@ -49,6 +49,8 @@
 
 ## Sobre o Projeto
 
+[![XConversion Screenshot][product-screenshot]](https://github.com/Nadizin/XConversion)
+
 O **XConversion** é um conversor universal de arquivos escrito em **Rust**, com tema **AMOLED preto e branco** e foco em não gastar memória à toa: nenhum serviço fica residente na bandeja. A extensão do menu de contexto só carrega quando você clica com o botão direito em um arquivo, abre o `xconversion`, converte e fecha.
 
 Destaques técnicos:
@@ -97,7 +99,7 @@ Clique com o botão direito em qualquer mídia ou arquivo suportado pelo menu de
 
 ```text
 ├── crates/      # Workspace Rust com núcleo de conversão, UI e extensão de contexto
-├── packaging/   # Ícones, manifestos e scripts de empacotamento Windows/Linux
+├── packaging/   # Ícones, captura de tela, manifestos e scripts de empacotamento Windows/Linux
 └── Cargo.toml   # Definição do workspace Cargo
 ```
 
@@ -126,3 +128,4 @@ Link do Projeto: [https://github.com/Nadizin/XConversion](https://github.com/Nad
 [rust-url]: https://www.rust-lang.org/
 [ffmpeg-shield]: https://img.shields.io/badge/FFmpeg-007808?style=for-the-badge&logo=ffmpeg&logoColor=white
 [ffmpeg-url]: https://ffmpeg.org/
+[product-screenshot]: packaging/assets/screenshot.png

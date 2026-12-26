@@ -51,13 +51,13 @@
 
 [![XConversion Screenshot][product-screenshot]](https://github.com/Nadizin/XConversion)
 
-O **XConversion** é um conversor universal de arquivos escrito em **Rust**, com tema **AMOLED preto e branco** e foco em não gastar memória à toa: nenhum serviço fica residente na bandeja. A extensão do menu de contexto só carrega quando você clica com o botão direito em um arquivo, abre o `xconversion`, converte e fecha.
+O **XConversion** é um conversor universal de arquivos escrito em **Rust**, com tema **AMOLED preto e branco** e foco em não gastar memória à toa: nenhum serviço fica rodando na bandeja. A extensão do menu de contexto só carrega quando você clica com o botão direito em um arquivo, abre o `xconversion`, converte e fecha.
 
-Destaques técnicos:
-- **Aceleração multi-GPU**: detecta automaticamente e testa 2 frames reais em **NVIDIA** (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`), **AMD Radeon** (`h264_amf`, `hevc_amf`, `av1_amf`, `VAAPI`), **Intel** (`h264_qsv`, `hevc_qsv`, `av1_qsv`, `vp9_qsv`, `VAAPI`) e **Windows MediaFoundation** (`h264_mf`, `hevc_mf`). Na aba **Application**, dá para deixar em `Auto (Melhor GPU)` ou fixar uma GPU específica.
-- **FFmpeg atualizado sob demanda**: baixa automaticamente um FFmpeg recente (9.1+ no Windows / master GPL no Linux) sem depender de binários antigos.
-- **Progresso sem travamentos**: usa `-progress pipe:1` com drenagem assíncrona separada de `stdout` e `stderr`, evitando bloqueios de buffer no meio da conversão.
-- **Saída compatível**: `To Mp4` e `To Mkv` geram H.264 8-bit (`yuv420p`, profile `high`) + AAC + `+faststart`.
+O que ele traz por baixo dos panos:
+- **Aceleração multi-GPU**: detecta automaticamente e testa 2 frames reais em **NVIDIA** (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`), **AMD Radeon** (`h264_amf`, `hevc_amf`, `av1_amf`, `VAAPI`), **Intel** (`h264_qsv`, `hevc_qsv`, `av1_qsv`, `vp9_qsv`, `VAAPI`) e **Windows MediaFoundation** (`h264_mf`, `hevc_mf`). Na aba **Application**, você pode deixar em `Auto (Melhor GPU)` ou escolher uma GPU específica.
+- **FFmpeg atualizado sob demanda**: baixa automaticamente um FFmpeg recente (9.1+ no Windows / master GPL no Linux), evitando problemas com binários antigos.
+- **Progresso sem travamentos**: usa `-progress pipe:1` com leitura assíncrona separada de `stdout` e `stderr`, o que evita bloqueios de buffer no meio da conversão.
+- **Saída compatível**: `To Mp4` e `To Mkv` geram H.264 8-bit (`yuv420p`, profile `high`) com AAC e `+faststart`.
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 
@@ -77,10 +77,10 @@ Destaques técnicos:
 
 ### Instalação
 
-**Opção 1 — Baixar binário:**
-Pegue a versão mais recente na aba [Releases](https://github.com/Nadizin/XConversion/releases).
+**Opção 1: baixar binário**
+Baixe a versão mais recente na aba [Releases](https://github.com/Nadizin/XConversion/releases).
 
-**Opção 2 — Compilar do código-fonte:**
+**Opção 2: compilar do código-fonte**
 ```bash
 git clone https://github.com/Nadizin/XConversion.git
 cd XConversion
@@ -91,7 +91,7 @@ cargo build --release
 
 ## Uso
 
-Clique com o botão direito em qualquer mídia ou arquivo suportado pelo menu de contexto do sistema e escolha o formato de destino, ou abra o aplicativo diretamente para configurar presets e GPU preferida na aba **Application**.
+Clique com o botão direito em qualquer mídia ou arquivo suportado pelo menu de contexto do sistema e escolha o formato de destino, ou abra o aplicativo diretamente para ajustar presets e selecionar a GPU preferida na aba **Application**.
 
 <p align="right">(<a href="#readme-top">voltar ao topo</a>)</p>
 

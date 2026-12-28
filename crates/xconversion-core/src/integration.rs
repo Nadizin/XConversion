@@ -5,6 +5,13 @@ use std::path::Path;
 
 use crate::config::AppConfig;
 
+const COMPACT_SHORTCUTS: &[(&str, &str, &str)] = &[
+    ("balanced", "Equilibrado", "compact --preset balanced"),
+    ("8mb", "8 MB (Discord)", "compact --preset balanced --max-mb 8"),
+    ("16mb", "16 MB (WhatsApp)", "compact --preset balanced --max-mb 16"),
+    ("25mb", "25 MB (Email)", "compact --preset balanced --max-mb 25"),
+];
+
 #[derive(Debug, Clone)]
 pub struct IntegrationStatus {
     pub installed: bool,
@@ -154,9 +161,9 @@ mod windows_impl {
 
             // Windows Explorer static cascade menus display at most 16 items per level.
             // Keep top presets + folders + Configure presets... within 16 by placing overflow root presets into "More formats".
-            let total_entries = root_presets.len() + folders.len() + 1;
+            let total_entries = root_presets.len() + folders.len() + 2;
             let (direct_roots, overflow_roots) = if total_entries > 16 {
-                let reserve = folders.len() + 2; // folders + "More formats" + "Configure presets..."
+                let reserve = folders.len() + 3; // folders + "More formats" + "Compactar" + "Configure presets..."
                 let keep = 16usize.saturating_sub(reserve);
                 let split_idx = keep.min(root_presets.len());
                 (&root_presets[..split_idx], &root_presets[split_idx..])
@@ -200,6 +207,20 @@ mod windows_impl {
 
             for (folder_name, items) in &folders {
                 write_folder(folder_name, items)?;
+            }
+
+            // Add Compactar submenu with quick presets
+            let (cmp_key, _) = shell_sub.create_subkey("98_compact")?;
+            cmp_key.set_value("MUIVerb", &"Compactar")?;
+            cmp_key.set_value("SubCommands", &"")?;
+            cmp_key.set_value("Icon", &"imageres.dll,-174")?;
+            let (cmp_sub, _) = cmp_key.create_subkey("shell")?;
+            for (idx, (slug, label, args)) in COMPACT_SHORTCUTS.iter().enumerate() {
+                let (item_key, _) = cmp_sub.create_subkey(format!("{idx:02}_{slug}"))?;
+                item_key.set_value("MUIVerb", label)?;
+                let (cmd_key, _) = item_key.create_subkey("command")?;
+                let cmdline = format!("\"{exe_str}\" {args} \"%1\"");
+                cmd_key.set_value("", &cmdline)?;
             }
 
             // Add Settings entry at the bottom of the submenu with gear icon
@@ -369,7 +390,10 @@ mod linux_impl {
         // 2. KDE Dolphin ServiceMenu (~/.local/share/kio/servicemenus/xconversion.desktop)
         let kio_dir = home.join(".local/share/kio/servicemenus");
         std::fs::create_dir_all(&kio_dir)?;
-        let action_ids: Vec<String> = enabled_presets.iter().map(|p| p.id.clone()).collect();
+        let mut action_ids: Vec<String> = enabled_presets.iter().map(|p| p.id.clone()).collect();
+        for (slug, _, _) in COMPACT_SHORTCUTS {
+            action_ids.push(format!("compact-{slug}"));
+        }
         let has_extra_docs = enabled_presets
             .iter()
             .any(|p| matches!(p.category.as_str(), "Document" | "Data" | "Archive"));
@@ -387,6 +411,11 @@ mod linux_impl {
             dolphin.push_str(&format!(
                 "[Desktop Action {}]\nName={}\nExec=\"{}\" convert --preset {} %F\n\n",
                 p.id, label, exe, p.id
+            ));
+        }
+        for (slug, label, args) in COMPACT_SHORTCUTS {
+            dolphin.push_str(&format!(
+                "[Desktop Action compact-{slug}]\nName=Compactar: {label}\nExec=\"{exe}\" {args} %F\n\n"
             ));
         }
         let dolphin_path = kio_dir.join("xconversion.desktop");
@@ -416,6 +445,14 @@ mod linux_impl {
             std::fs::write(&script_path, script)?;
             std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
         }
+        let naut_compact = naut_dir.join("Compactar");
+        std::fs::create_dir_all(&naut_compact)?;
+        for (_, label, args) in COMPACT_SHORTCUTS {
+            let script_path = naut_compact.join(label.replace('/', "-"));
+            let script = format!("#!/usr/bin/env bash\nexec \"{exe}\" {args} \"$@\"\n");
+            std::fs::write(&script_path, script)?;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+        }
 
         // 4. Cinnamon Nemo Actions (~/.local/share/nemo/actions/)
         let nemo_dir = home.join(".local/share/nemo/actions");
@@ -428,6 +465,15 @@ mod linux_impl {
             );
             std::fs::write(
                 nemo_dir.join(format!("xconversion-{}.nemo_action", p.id)),
+                action,
+            )?;
+        }
+        for (slug, label, args) in COMPACT_SHORTCUTS {
+            let action = format!(
+                "[Nemo Action]\nName=XConversion Compactar: {label}\nExec=\"{exe}\" {args} %F\nSelection=any\nExtensions=any;\n"
+            );
+            std::fs::write(
+                nemo_dir.join(format!("xconversion-compact-{slug}.nemo_action")),
                 action,
             )?;
         }
@@ -450,6 +496,11 @@ mod linux_impl {
                     p.id
                 )),
             );
+        }
+        for (slug, _, _) in COMPACT_SHORTCUTS {
+            let _ = std::fs::remove_file(home.join(format!(
+                ".local/share/nemo/actions/xconversion-compact-{slug}.nemo_action"
+            )));
         }
         Ok("Integracao de menu de contexto Linux removida.".into())
     }

@@ -1,5 +1,7 @@
-use iced::widget::{button, checkbox, container, pick_list, progress_bar, slider, text_input};
-use iced::{Border, Color, Theme};
+use iced::widget::{
+    button, checkbox, container, pick_list, progress_bar, scrollable, slider, text_input,
+};
+use iced::{Border, Color, Element, Length, Theme};
 
 // Pure AMOLED Black & White palette
 pub const BG_PURE_BLACK: Color = Color::from_rgb(0.0, 0.0, 0.0);
@@ -329,4 +331,130 @@ pub fn ok_progress(_theme: &Theme) -> progress_bar::Style {
             radius: 999.0.into(),
         },
     }
+}
+
+pub fn subcard_style(active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(
+            if active {
+                BG_ELEVATED
+            } else {
+                Color::from_rgb(0.06, 0.06, 0.06)
+            }
+            .into(),
+        ),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn mode_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        if active {
+            button::Style {
+                background: Some(TEXT_PRIMARY.into()),
+                text_color: BG_PURE_BLACK,
+                border: Border {
+                    color: TEXT_PRIMARY,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            }
+        } else {
+            let (bg, border_c) = match status {
+                button::Status::Hovered => (BG_ELEVATED, BORDER_STRONG),
+                button::Status::Pressed => (Color::from_rgb(0.12, 0.12, 0.12), BORDER_STRONG),
+                _ => (BG_SURFACE, BORDER_SUBTLE),
+            };
+            button::Style {
+                background: Some(bg.into()),
+                text_color: TEXT_PRIMARY,
+                border: Border {
+                    color: border_c,
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            }
+        }
+    }
+}
+
+pub fn accordion_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border_c) = match status {
+        button::Status::Hovered => (BG_ELEVATED, BORDER_STRONG),
+        _ => (Color::from_rgb(0.06, 0.06, 0.06), BORDER_SUBTLE),
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: TEXT_PRIMARY,
+        border: Border {
+            color: border_c,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn amoled_scrollable(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let scroller_color = match status {
+        scrollable::Status::Dragged {
+            is_vertical_scrollbar_dragged: true,
+            ..
+        }
+        | scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged: true,
+            ..
+        } => TEXT_PRIMARY,
+        scrollable::Status::Hovered {
+            is_vertical_scrollbar_hovered: true,
+            ..
+        }
+        | scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered: true,
+            ..
+        } => TEXT_MUTED,
+        _ => BORDER_STRONG,
+    };
+    let rail = scrollable::Rail {
+        background: Some(Color::from_rgb(0.03, 0.03, 0.03).into()),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        },
+        scroller: scrollable::Scroller {
+            color: scroller_color,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 999.0.into(),
+            },
+        },
+    };
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+    }
+}
+
+pub fn vscroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> scrollable::Scrollable<'a, M> {
+    scrollable(content)
+        .height(Length::Fill)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(6)
+                .scroller_width(6)
+                .spacing(8),
+        ))
+        .style(amoled_scrollable)
 }

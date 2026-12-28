@@ -25,9 +25,11 @@ resvg.workspace = true
 rawloader.workspace = true
 imagepipe.workspace = true
 hayro.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 trash.workspace = true
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 xz2.workspace = true
 
 [target.'cfg(windows)'.dependencies]

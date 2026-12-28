@@ -1,16 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod compactor_tab;
 mod theme;
+
+use compactor_tab::{CompactorMsg, CompactorState};
 
 use clap::{Parser, Subcommand};
 use iced::widget::{
-    button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row,
-    scrollable, slider, text, text_input, toggler, Space,
+    button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row, slider,
+    text, text_input, toggler, Space,
 };
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use xconversion_core::converter::{
@@ -40,6 +45,15 @@ enum UiCommand {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Abre a janelinha compacta de compactacao (usado pelo menu de contexto)
+    Compact {
+        #[arg(short, long, default_value = "balanced")]
+        preset: String,
+        #[arg(long)]
+        max_mb: Option<f64>,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Abre a janela de configuracoes e presets
     Settings,
 }
@@ -47,6 +61,7 @@ enum UiCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
     PopupConvert,
+    PopupCompact,
     Dashboard,
 }
 
@@ -55,6 +70,7 @@ enum DashTab {
     ConversionPresets,
     Extras,
     Converter,
+    Compactor,
     Application,
 }
 
@@ -108,9 +124,12 @@ enum WorkerSignal {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Tick,
+    Worker(WorkerSignal),
+    CompactorSignal(compactor_tab::CompactorSignal),
+    AutoCloseTick,
     FileDropped(PathBuf),
     SwitchTab(DashTab),
+    Compactor(CompactorMsg),
     // Quick converter tab
     SelectQuickPreset(String),
     PickFiles,
@@ -120,6 +139,7 @@ enum Message {
     CancelConversion,
     KeepOpen,
     OpenOutputFolder(PathBuf),
+    SendToCompactor(PathBuf),
     CloseApp,
     // 3-Column Presets Editor
     SelectPresetIndex(usize),
@@ -173,9 +193,10 @@ struct XConversionApp {
     max_size_input: String,
     presets_dirty: bool,
     // Async worker communication
-    rx: Arc<Mutex<mpsc::UnboundedReceiver<WorkerSignal>>>,
+    rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<WorkerSignal>>>,
     tx: mpsc::UnboundedSender<WorkerSignal>,
     cancel_flag: Arc<AtomicBool>,
+    refresh_in_flight: Arc<AtomicBool>,
     // Runtime state
     is_busy: bool,
     download_progress: Option<DownloadProgress>,
@@ -192,6 +213,7 @@ struct XConversionApp {
     integration_status: IntegrationStatus,
     extras_statuses: Vec<ExtraPackStatus>,
     dismiss_extras_notice: bool,
+    compactor: CompactorState,
 }
 
 impl XConversionApp {
@@ -199,8 +221,11 @@ impl XConversionApp {
         let paths = AppPaths::resolve().expect("Falha ao resolver caminhos do app");
         let config = AppConfig::load_or_create(&paths).unwrap_or_default();
         let (tx, rx) = mpsc::unbounded_channel();
-        let integration_status = OsIntegration::status();
-        let extras_statuses = ExtrasManager::new(paths.clone()).status_all(&config);
+        let integration_status = IntegrationStatus {
+            installed: false,
+            details: "Verificando...".into(),
+        };
+        let extras_statuses = Vec::new();
 
         let first_preset_id = config
             .presets
@@ -209,12 +234,26 @@ impl XConversionApp {
             .map(|p| p.id.clone())
             .unwrap_or_else(|| "to-mp4".into());
 
-        let (mode, tab, auto_start) = match args.command {
-            Some(UiCommand::Convert { preset, files }) => {
-                (AppMode::PopupConvert, DashTab::Converter, Some((preset, files)))
+        let (mode, tab, auto_convert, auto_compact) = match args.command {
+            Some(UiCommand::Convert { preset, files }) => (
+                AppMode::PopupConvert,
+                DashTab::Converter,
+                Some((preset, files)),
+                None,
+            ),
+            Some(UiCommand::Compact {
+                preset,
+                max_mb,
+                files,
+            }) => (
+                AppMode::PopupCompact,
+                DashTab::Compactor,
+                None,
+                Some((preset, max_mb, files)),
+            ),
+            Some(UiCommand::Settings) | None => {
+                (AppMode::Dashboard, DashTab::ConversionPresets, None, None)
             }
-            Some(UiCommand::Settings) => (AppMode::Dashboard, DashTab::ConversionPresets, None),
-            None => (AppMode::Dashboard, DashTab::ConversionPresets, None),
         };
 
         let initial_max_size = config
@@ -232,9 +271,10 @@ impl XConversionApp {
             selected_preset_idx: 0,
             max_size_input: initial_max_size,
             presets_dirty: false,
-            rx: Arc::new(Mutex::new(rx)),
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
             tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
             is_busy: false,
             download_progress: None,
             jobs: Vec::new(),
@@ -248,10 +288,25 @@ impl XConversionApp {
             integration_status,
             extras_statuses,
             dismiss_extras_notice: false,
+            compactor: CompactorState::default(),
         };
 
-        if let Some((preset_id, files)) = auto_start {
+        if let Some((preset_id, files)) = auto_convert {
             app.launch_conversion(preset_id, files);
+        } else if let Some((preset_slug, max_mb, files)) = auto_compact {
+            let paths = app.paths.clone();
+            let prefer_managed = app.config.prefer_managed_ffmpeg;
+            let prefer_gpu = app.config.prefer_gpu;
+            let preferred_vendor = app.config.preferred_gpu_vendor;
+            app.compactor.start_popup_compact(
+                &preset_slug,
+                max_mb,
+                files,
+                paths,
+                prefer_managed,
+                prefer_gpu,
+                preferred_vendor,
+            );
         } else {
             app.spawn_refresh_status(false);
         }
@@ -262,6 +317,7 @@ impl XConversionApp {
     fn title(&self) -> String {
         match self.mode {
             AppMode::PopupConvert => "XConversion".into(),
+            AppMode::PopupCompact => "XConversion — Compactar".into(),
             AppMode::Dashboard => "XConversion — Settings & Converter".into(),
         }
     }
@@ -271,13 +327,20 @@ impl XConversionApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::new();
-        let interval = if self.is_busy || self.auto_close_ticks.is_some() {
-            std::time::Duration::from_millis(40)
-        } else {
-            std::time::Duration::from_millis(250)
-        };
-        subs.push(iced::time::every(interval).map(|_| Message::Tick));
+        let mut subs = vec![
+            receiver_subscription("worker-signals", Arc::clone(&self.rx), Message::Worker),
+            receiver_subscription(
+                "compactor-signals",
+                Arc::clone(&self.compactor.rx),
+                Message::CompactorSignal,
+            ),
+        ];
+
+        if self.auto_close_ticks.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_millis(200)).map(|_| Message::AutoCloseTick),
+            );
+        }
 
         if self.mode == AppMode::Dashboard {
             subs.push(iced::event::listen_with(|event, _status, _id| match event {
@@ -292,10 +355,17 @@ impl XConversionApp {
     }
 
     fn spawn_refresh_status(&self, force_reprobe: bool) {
+        if !force_reprobe && self.refresh_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if force_reprobe {
+            self.refresh_in_flight.store(true, Ordering::Release);
+        }
         let paths = self.paths.clone();
         let prefer_managed = self.config.prefer_managed_ffmpeg;
         let config_snap = self.config.clone();
         let tx = self.tx.clone();
+        let in_flight = Arc::clone(&self.refresh_in_flight);
         tokio::spawn(async move {
             let mgr = EngineManager::new(paths.clone());
             let engine = mgr.status(prefer_managed).await;
@@ -318,14 +388,22 @@ impl XConversionApp {
             } else {
                 None
             };
-            let integration = OsIntegration::status();
-            let extras = ExtrasManager::new(paths).status_all(&config_snap);
-            let _ = tx.send(WorkerSignal::StatusRefreshed {
-                engine,
-                gpu,
-                integration,
-                extras,
-            });
+            let paths_bg = paths.clone();
+            let blocking = tokio::task::spawn_blocking(move || {
+                let integration = OsIntegration::status();
+                let extras = ExtrasManager::new(paths_bg).status_all(&config_snap);
+                (integration, extras)
+            })
+            .await;
+            if let Ok((integration, extras)) = blocking {
+                let _ = tx.send(WorkerSignal::StatusRefreshed {
+                    engine,
+                    gpu,
+                    integration,
+                    extras,
+                });
+            }
+            in_flight.store(false, Ordering::Release);
         });
     }
 
@@ -413,7 +491,19 @@ impl XConversionApp {
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
             let tx_ev = tx.clone();
             let forwarder = tokio::spawn(async move {
+                let mut last_progress: HashMap<usize, Instant> = HashMap::new();
                 while let Some(ev) = ev_rx.recv().await {
+                    if let ConversionEvent::Progress { job_id, ref metrics } = ev {
+                        let now = Instant::now();
+                        let allow = metrics.percent >= 99.9
+                            || last_progress
+                                .get(&job_id)
+                                .is_none_or(|t| now.duration_since(*t) >= Duration::from_millis(60));
+                        if !allow {
+                            continue;
+                        }
+                        last_progress.insert(job_id, now);
+                    }
                     let _ = tx_ev.send(WorkerSignal::Conversion(ev));
                 }
             });
@@ -422,6 +512,14 @@ impl XConversionApp {
             let _ = forwarder.await;
             let _ = tx.send(WorkerSignal::BatchFinished);
         });
+    }
+
+    fn resolved_compactor_hw(&self) -> xcompactor_core::HwAccel {
+        compactor_tab::resolve_app_hw_accel(
+            self.config.prefer_gpu,
+            self.config.preferred_gpu_vendor,
+            self.gpu_caps.as_ref(),
+        )
     }
 
     fn selected_preset_mut(&mut self) -> Option<&mut Preset> {
@@ -440,17 +538,28 @@ impl XConversionApp {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Tick => {
-                let mut drained = Vec::new();
-                if let Ok(mut rx) = self.rx.lock() {
-                    while let Ok(sig) = rx.try_recv() {
-                        drained.push(sig);
-                    }
+            Message::Worker(sig) => {
+                self.apply_signal(sig);
+            }
+            Message::CompactorSignal(sig) => {
+                let should_autoclose = matches!(
+                    &sig,
+                    compactor_tab::CompactorSignal::BatchDone(s)
+                        if self.mode == AppMode::PopupCompact
+                            && self.config.auto_close_on_success
+                            && !self.keep_open
+                            && s.failed == 0
+                            && s.cancelled == 0
+                );
+                if let Some(msg) = self.compactor.apply_signal(sig) {
+                    self.banner = Some(msg);
                 }
-                for sig in drained {
-                    self.apply_signal(sig);
+                if should_autoclose {
+                    let ticks = (self.config.auto_close_delay_ms / 200).max(5) as u32;
+                    self.auto_close_ticks = Some(ticks);
                 }
-
+            }
+            Message::AutoCloseTick => {
                 if let Some(rem) = self.auto_close_ticks {
                     if self.keep_open {
                         self.auto_close_ticks = None;
@@ -462,10 +571,41 @@ impl XConversionApp {
                 }
             }
             Message::FileDropped(path) => {
-                if path.is_file() && !self.pending_files.contains(&path) {
+                if self.tab == DashTab::Compactor {
+                    let app_hw = self.resolved_compactor_hw();
+                    let (task, banner) =
+                        self.compactor
+                            .update(CompactorMsg::PathDropped(path), None, app_hw);
+                    if let Some(msg) = banner {
+                        self.banner = Some(msg);
+                    }
+                    return task.map(Message::Compactor);
+                } else if path.is_file() && !self.pending_files.contains(&path) {
                     self.pending_files.push(path);
                     self.tab = DashTab::Converter;
                 }
+            }
+            Message::Compactor(cmsg) => {
+                if let CompactorMsg::SendToConverter(path) = cmsg {
+                    if !self.is_busy {
+                        self.jobs.clear();
+                    }
+                    if path.is_file() && !self.pending_files.contains(&path) {
+                        self.pending_files.push(path);
+                    }
+                    self.tab = DashTab::Converter;
+                    return Task::none();
+                }
+                let ff = self
+                    .engine_status
+                    .as_ref()
+                    .and_then(|e| e.ffmpeg_path.clone());
+                let app_hw = self.resolved_compactor_hw();
+                let (task, banner) = self.compactor.update(cmsg, ff, app_hw);
+                if let Some(msg) = banner {
+                    self.banner = Some(msg);
+                }
+                return task.map(Message::Compactor);
             }
             Message::SwitchTab(tab) => {
                 self.tab = tab;
@@ -522,8 +662,18 @@ impl XConversionApp {
                 self.auto_close_ticks = None;
             }
             Message::OpenOutputFolder(path) => {
-                let folder = path.parent().unwrap_or(&path);
-                let _ = open::that(folder);
+                compactor_tab::open_in_file_manager(&path);
+            }
+            Message::SendToCompactor(path) => {
+                self.tab = DashTab::Compactor;
+                let app_hw = self.resolved_compactor_hw();
+                let (task, banner) =
+                    self.compactor
+                        .update(CompactorMsg::PathDropped(path), None, app_hw);
+                if let Some(msg) = banner {
+                    self.banner = Some(msg);
+                }
+                return task.map(Message::Compactor);
             }
             Message::CloseApp => {
                 return iced::exit();
@@ -1069,7 +1219,7 @@ impl XConversionApp {
                         .iter()
                         .all(|j| matches!(j.phase, JobPhase::Completed { .. }))
                 {
-                    let ticks = (self.config.auto_close_delay_ms / 40).max(20) as u32;
+                    let ticks = (self.config.auto_close_delay_ms / 200).max(5) as u32;
                     self.auto_close_ticks = Some(ticks);
                 }
             }
@@ -1108,6 +1258,7 @@ impl XConversionApp {
     fn view(&self) -> Element<'_, Message> {
         let content = match self.mode {
             AppMode::PopupConvert => self.view_popup(),
+            AppMode::PopupCompact => self.view_popup_compact(),
             AppMode::Dashboard => self.view_dashboard(),
         };
 
@@ -1154,7 +1305,7 @@ impl XConversionApp {
         for job in &self.jobs {
             list = list.push(self.view_job_card(job));
         }
-        body = body.push(scrollable(list).height(Length::Fill));
+        body = body.push(theme::vscroll(list));
 
         let footer = if self.is_busy {
             row![
@@ -1171,7 +1322,7 @@ impl XConversionApp {
         } else {
             let mut r = row![].spacing(8).align_y(Alignment::Center);
             if let Some(ticks) = self.auto_close_ticks {
-                let secs = (ticks as f32 * 0.04).ceil() as u32;
+                let secs = (ticks as f32 * 0.2).ceil() as u32;
                 r = r.push(
                     text(format!("Fechando em {secs}s..."))
                         .size(12)
@@ -1191,6 +1342,78 @@ impl XConversionApp {
                         .padding([6, 12])
                         .style(theme::ghost_button)
                         .on_press(Message::OpenOutputFolder(first.output.clone())),
+                );
+            }
+            r = r.push(
+                button(text("Fechar").size(12))
+                    .padding([6, 16])
+                    .style(theme::primary_button)
+                    .on_press(Message::CloseApp),
+            );
+            r
+        };
+
+        body.push(footer).into()
+    }
+
+    fn view_popup_compact(&self) -> Element<'_, Message> {
+        let header = row![
+            text("XCONVERSION").size(16).color(theme::TEXT_PRIMARY),
+            Space::with_width(Length::Fill),
+            container(text("Compactor").size(11).color(theme::TEXT_MUTED))
+                .padding([3, 10])
+                .style(theme::pill_style(theme::BORDER_SUBTLE, theme::TEXT_MUTED)),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut body = column![header, horizontal_rule(1)].spacing(12);
+
+        if let Some(ref msg) = self.banner {
+            body = body.push(
+                container(text(msg).size(12).color(theme::TEXT_PRIMARY))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(theme::card_style),
+            );
+        }
+
+        body = body.push(self.compactor.view_popup_items(Message::Compactor));
+
+        let footer = if self.compactor.is_running {
+            row![
+                text("Compactando localmente...")
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+                Space::with_width(Length::Fill),
+                button(text("Cancelar").size(12))
+                    .padding([6, 14])
+                    .style(theme::danger_button)
+                    .on_press(Message::Compactor(CompactorMsg::Cancel)),
+            ]
+            .align_y(Alignment::Center)
+        } else {
+            let mut r = row![].spacing(8).align_y(Alignment::Center);
+            if let Some(ticks) = self.auto_close_ticks {
+                let secs = (ticks as f32 * 0.2).ceil() as u32;
+                r = r.push(
+                    text(format!("Fechando em {secs}s..."))
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                );
+                r = r.push(
+                    button(text("Manter aberta").size(12))
+                        .padding([6, 12])
+                        .style(theme::ghost_button)
+                        .on_press(Message::KeepOpen),
+                );
+            }
+            r = r.push(Space::with_width(Length::Fill));
+            if let Some(path) = self.compactor.first_output_path() {
+                r = r.push(
+                    button(text("Abrir pasta").size(12))
+                        .padding([6, 12])
+                        .style(theme::ghost_button)
+                        .on_press(Message::OpenOutputFolder(path)),
                 );
             }
             r = r.push(
@@ -1244,6 +1467,10 @@ impl XConversionApp {
                 .padding([6, 14])
                 .style(theme::tab_button(self.tab == DashTab::Converter))
                 .on_press(Message::SwitchTab(DashTab::Converter)),
+            button(text("Compactor").size(12))
+                .padding([6, 14])
+                .style(theme::tab_button(self.tab == DashTab::Compactor))
+                .on_press(Message::SwitchTab(DashTab::Compactor)),
             button(text("Application").size(12))
                 .padding([6, 14])
                 .style(theme::tab_button(self.tab == DashTab::Application))
@@ -1270,6 +1497,11 @@ impl XConversionApp {
             DashTab::ConversionPresets => self.view_tab_presets_3col(),
             DashTab::Extras => self.view_tab_extras(),
             DashTab::Converter => self.view_tab_convert(),
+            DashTab::Compactor => {
+                let ffmpeg_ready = self.engine_status.as_ref().is_some_and(|e| e.installed);
+                self.compactor
+                    .view(ffmpeg_ready, self.resolved_compactor_hw(), Message::Compactor)
+            }
             DashTab::Application => self.view_tab_application(),
         };
 
@@ -1320,7 +1552,7 @@ impl XConversionApp {
 
         let left_col = container(
             column![
-                scrollable(list_col).height(Length::Fill),
+                theme::vscroll(list_col),
                 horizontal_rule(1),
                 sidebar_actions,
             ]
@@ -1644,7 +1876,7 @@ impl XConversionApp {
 
         center_col = center_col.push(template_sec);
 
-        let middle_pane = container(scrollable(center_col).height(Length::Fill))
+        let middle_pane = container(theme::vscroll(center_col))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding([0, 6]);
@@ -1685,7 +1917,7 @@ impl XConversionApp {
             inputs_col = inputs_col.push(Space::with_height(Length::Fixed(4.0)));
         }
 
-        let right_col = container(scrollable(inputs_col).height(Length::Fill))
+        let right_col = container(theme::vscroll(inputs_col))
             .width(Length::Fixed(205.0))
             .height(Length::Fill)
             .padding(10)
@@ -1843,7 +2075,7 @@ impl XConversionApp {
             list = list.push(card);
         }
 
-        scrollable(list).height(Length::Fill).into()
+        theme::vscroll(list).into()
     }
 
     fn view_tab_convert(&self) -> Element<'_, Message> {
@@ -1942,14 +2174,14 @@ impl XConversionApp {
                             .style(theme::card_style),
                     );
                 }
-                content = content.push(scrollable(files_col).height(Length::Fill));
+                content = content.push(theme::vscroll(files_col));
             }
         } else {
             let mut list = column![].spacing(10);
             for job in &self.jobs {
                 list = list.push(self.view_job_card(job));
             }
-            content = content.push(scrollable(list).height(Length::Fill));
+            content = content.push(theme::vscroll(list));
         }
 
         content.height(Length::Fill).into()
@@ -2113,8 +2345,7 @@ impl XConversionApp {
         .width(Length::Fill)
         .style(theme::card_style);
 
-        scrollable(column![menu_card, engine_card, gpu_card].spacing(12))
-            .height(Length::Fill)
+        theme::vscroll(column![menu_card, engine_card, gpu_card].spacing(12))
             .into()
     }
 
@@ -2226,32 +2457,68 @@ impl XConversionApp {
             theme::white_progress
         };
 
-        container(
-            column![
-                row![
-                    column![
-                        text(in_name).size(13).color(theme::TEXT_PRIMARY),
-                        text(out_subtitle)
-                            .size(11)
-                            .color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(2),
-                    Space::with_width(Length::Fill),
-                    container(text(badge_text).size(10).color(status_color))
-                        .padding([3, 9])
-                        .style(theme::pill_style(status_color, status_color)),
+        let mut card_col = column![
+            row![
+                column![
+                    text(in_name).size(13).color(theme::TEXT_PRIMARY),
+                    text(out_subtitle).size(11).color(theme::TEXT_MUTED),
                 ]
-                .align_y(Alignment::Center),
-                progress_bar(0.0..=100.0, pct).height(4).style(bar_style),
-                text(meta).size(11).color(status_color),
+                .spacing(2),
+                Space::with_width(Length::Fill),
+                container(text(badge_text).size(10).color(status_color))
+                    .padding([3, 9])
+                    .style(theme::pill_style(status_color, status_color)),
             ]
-            .spacing(7),
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .style(theme::card_style)
-        .into()
+            .align_y(Alignment::Center),
+            progress_bar(0.0..=100.0, pct).height(4).style(bar_style),
+            text(meta).size(11).color(status_color),
+        ]
+        .spacing(7);
+
+        if is_done {
+            let mut actions = row![button(text("Abrir pasta").size(11))
+                .padding([3, 9])
+                .style(theme::ghost_button)
+                .on_press(Message::OpenOutputFolder(job.output.clone()))]
+            .spacing(6);
+            if self.mode == AppMode::Dashboard {
+                actions = actions.push(
+                    button(text("Enviar p/ Compactor").size(11))
+                        .padding([3, 9])
+                        .style(theme::ghost_button)
+                        .on_press(Message::SendToCompactor(job.output.clone())),
+                );
+            }
+            card_col = card_col.push(actions);
+        }
+
+        container(card_col)
+            .padding(12)
+            .width(Length::Fill)
+            .style(theme::card_style)
+            .into()
     }
+}
+
+fn receiver_subscription<T, M>(
+    id: &'static str,
+    rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<T>>>,
+    map: fn(T) -> M,
+) -> Subscription<M>
+where
+    T: Send + 'static,
+    M: Send + 'static,
+{
+    Subscription::run_with_id(
+        id,
+        iced::futures::stream::unfold(rx, move |rx| async move {
+            let item = {
+                let mut guard = rx.lock().await;
+                guard.recv().await
+            };
+            item.map(|val| (map(val), rx))
+        }),
+    )
 }
 
 fn format_size_mb(mb: f32) -> String {
@@ -2271,7 +2538,10 @@ fn main() -> iced::Result {
         .init();
 
     let args = CliArgs::parse();
-    let is_popup = matches!(args.command, Some(UiCommand::Convert { .. }));
+    let is_popup = matches!(
+        args.command,
+        Some(UiCommand::Convert { .. } | UiCommand::Compact { .. })
+    );
 
     let (win_size, min_size) = if is_popup {
         (iced::Size::new(500.0, 320.0), iced::Size::new(420.0, 240.0))

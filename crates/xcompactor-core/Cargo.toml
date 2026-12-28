@@ -1,0 +1,37 @@
+[package]
+name = "xcompactor-core"
+version = "2.0.4"
+edition.workspace = true
+authors = ["Nadizin"]
+license.workspace = true
+repository = "https://github.com/Nadizin/XCompactor"
+description = "Core compression engine for XCompactor (video, image, audio, PDF, documents, archives)"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "tga", "qoi"] }
+oxipng = { version = "9", default-features = false, features = ["parallel", "zopfli", "filetime"] }
+jpeg-encoder = "0.6"
+ravif = { version = "0.11", default-features = false, features = ["threading"] }
+rgb = "0.8"
+image-webp = "0.2"
+color_quant = "1.1"
+lopdf = "0.34"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = "7"
+lzma-rust2 = "0.10"
+sevenz-rust2 = "0.18"
+bzip2 = "0.5"
+zstd = "0.13"
+zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd", "time"] }
+tar = "0.4"
+tokio = { version = "1", features = ["full"] }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+num_cpus = "1"
+
+[dev-dependencies]
+tempfile = "3"

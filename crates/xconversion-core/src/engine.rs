@@ -306,7 +306,7 @@ fn extract_ffmpeg_zip(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn extract_ffmpeg_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -335,7 +335,7 @@ fn extract_ffmpeg_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(all(unix, not(target_os = "android"))))]
 fn extract_ffmpeg_tar_xz(_archive_path: &Path, _dest_dir: &Path) -> Result<()> {
     Err(anyhow!("tar.xz nao esperado no Windows"))
 }

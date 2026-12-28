@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use directories::ProjectDirs;
 use std::path::PathBuf;
 
@@ -14,9 +14,25 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
+    pub fn from_base_dir(base: PathBuf) -> Self {
+        let config_dir = base.join("config");
+        let data_dir = base.join("data");
+        let engines_dir = data_dir.join("engines");
+        let cache_dir = base.join("cache");
+        Self {
+            config_dir,
+            data_dir,
+            engines_dir,
+            cache_dir,
+        }
+    }
+
     pub fn resolve() -> Result<Self> {
-        let dirs = ProjectDirs::from("io", "XConversion", "XConversion")
-            .context("Nao foi possivel resolver os diretorios padrao do sistema")?;
+        let Some(dirs) = ProjectDirs::from("io", "XConversion", "XConversion") else {
+            return Ok(Self::from_base_dir(
+                std::env::temp_dir().join("xconversion"),
+            ));
+        };
 
         let config_dir = dirs.config_dir().to_path_buf();
         let data_dir = dirs.data_local_dir().to_path_buf();

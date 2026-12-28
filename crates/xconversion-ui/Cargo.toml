@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 xconversion-core = { path = "../xconversion-core" }
+xcompactor-core = { path = "../xcompactor-core" }
+uuid = { version = "1", features = ["v4"] }
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true
@@ -17,6 +19,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 iced.workspace = true
 rfd.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
 open.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]

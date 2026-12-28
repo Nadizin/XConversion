@@ -201,6 +201,21 @@ mod win_shell {
                 items.push(FolderExplorerCommand::new(folder_name, children).into());
             }
 
+            let compact_children: Vec<IExplorerCommand> = vec![
+                CompactExplorerCommand::new("Equilibrado".into(), "balanced".into(), None).into(),
+                CompactExplorerCommand::new("8 MB (Discord)".into(), "balanced".into(), Some(8))
+                    .into(),
+                CompactExplorerCommand::new(
+                    "16 MB (WhatsApp)".into(),
+                    "balanced".into(),
+                    Some(16),
+                )
+                .into(),
+                CompactExplorerCommand::new("25 MB (Email)".into(), "balanced".into(), Some(25))
+                    .into(),
+            ];
+            items.push(FolderExplorerCommand::new("Compactar".into(), compact_children).into());
+
             items.push(
                 PresetExplorerCommand::new(
                     "__settings__".into(),
@@ -408,6 +423,97 @@ mod win_shell {
             } else {
                 Ok(ECF_DEFAULT.0 as u32)
             }
+        }
+
+        fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
+            Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+        }
+    }
+
+    // =========================================================================
+    // Compact Shortcut Command ("Compactar > Equilibrado / 8 MB / 16 MB / 25 MB")
+    // =========================================================================
+    #[implement(IExplorerCommand)]
+    struct CompactExplorerCommand {
+        title: String,
+        preset: String,
+        max_mb: Option<u32>,
+    }
+
+    impl CompactExplorerCommand {
+        fn new(title: String, preset: String, max_mb: Option<u32>) -> Self {
+            OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
+            Self {
+                title,
+                preset,
+                max_mb,
+            }
+        }
+    }
+
+    impl Drop for CompactExplorerCommand {
+        fn drop(&mut self) {
+            OBJECT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl IExplorerCommand_Impl for CompactExplorerCommand_Impl {
+        fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+            alloc_co_task_pwstr(&self.title)
+        }
+
+        fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+            Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+        }
+
+        fn GetToolTip(
+            &self,
+            _psiitemarray: Option<&IShellItemArray>,
+        ) -> windows::core::Result<PWSTR> {
+            alloc_co_task_pwstr(&self.title)
+        }
+
+        fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
+            Ok(GUID::zeroed())
+        }
+
+        fn GetState(
+            &self,
+            psiitemarray: Option<&IShellItemArray>,
+            _foktobeslow: windows::Win32::Foundation::BOOL,
+        ) -> windows::core::Result<u32> {
+            if extract_selected_paths(psiitemarray).is_empty() {
+                Ok(ECS_HIDDEN.0 as u32)
+            } else {
+                Ok(ECS_ENABLED.0 as u32)
+            }
+        }
+
+        fn Invoke(
+            &self,
+            psiitemarray: Option<&IShellItemArray>,
+            _pbc: Option<&IBindCtx>,
+        ) -> windows::core::Result<()> {
+            let paths = extract_selected_paths(psiitemarray);
+            if paths.is_empty() {
+                return Ok(());
+            }
+            let exe = resolve_xconversion_exe();
+            let mut cmd = Command::new(exe);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.args(["compact", "--preset", &self.preset]);
+            if let Some(mb) = self.max_mb {
+                cmd.args(["--max-mb", &mb.to_string()]);
+            }
+            for p in paths {
+                cmd.arg(p);
+            }
+            let _ = cmd.spawn();
+            Ok(())
+        }
+
+        fn GetFlags(&self) -> windows::core::Result<u32> {
+            Ok(ECF_DEFAULT.0 as u32)
         }
 
         fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {

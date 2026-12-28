@@ -1,0 +1,49 @@
+[package]
+name = "xconversion-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android AMOLED interface for XConversion + Compactor (eframe/egui)"
+
+[lib]
+name = "xconversion_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+xconversion-core = { path = "../xconversion-core" }
+xcompactor-core = { path = "../xcompactor-core" }
+eframe = { version = "0.31.1", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "wayland",
+    "x11",
+    "android-native-activity",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+uuid = { version = "1", features = ["v4"] }
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = "0.30"
+android_logger = "0.14"
+jni = "0.21"
+
+[package.metadata.android]
+package = "com.nadizin.xconversion"
+apk_name = "xconversion"
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
+strip = "strip"
+resources = "android/res"
+
+[package.metadata.android.application]
+label = "XConversion"
+icon = "@mipmap/ic_launcher"
+theme = "@style/AppTheme"
+has_code = true
+
+[package.metadata.android.application.activity]
+name = "com.nadizin.xconversion.XConversionActivity"
+
+[package.metadata.android.sdk]
+min_sdk_version = 24
+target_sdk_version = 35

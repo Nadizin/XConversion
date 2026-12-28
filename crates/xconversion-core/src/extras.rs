@@ -321,50 +321,68 @@ impl ExtrasManager {
 }
 
 async fn resolve_latest_pandoc_url() -> Result<String> {
-    let client = reqwest::Client::builder()
-        .user_agent("XConversion/0.3")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-
-    #[cfg(target_os = "windows")]
-    let suffix = "windows-x86_64.zip";
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let suffix = "linux-amd64.tar.gz";
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let suffix = "linux-arm64.tar.gz";
-
-    if let Ok(resp) = client
-        .get("https://api.github.com/repos/jgm/pandoc/releases/latest")
-        .send()
-        .await
+    #[cfg(not(any(
+        target_os = "windows",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
     {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(assets) = json.get("assets").and_then(|a| a.as_array()) {
-                for asset in assets {
-                    let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                    let url = asset
-                        .get("browser_download_url")
-                        .and_then(|u| u.as_str())
-                        .unwrap_or("");
-                    if name.ends_with(suffix) && !url.is_empty() {
-                        return Ok(url.to_string());
+        return Err(anyhow!(
+            "Download automatico de Pandoc nao suportado nesta plataforma"
+        ));
+    }
+
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    {
+        let client = reqwest::Client::builder()
+            .user_agent("XConversion/0.3")
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?;
+
+        #[cfg(target_os = "windows")]
+        let suffix = "windows-x86_64.zip";
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let suffix = "linux-amd64.tar.gz";
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let suffix = "linux-arm64.tar.gz";
+
+        if let Ok(resp) = client
+            .get("https://api.github.com/repos/jgm/pandoc/releases/latest")
+            .send()
+            .await
+        {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(assets) = json.get("assets").and_then(|a| a.as_array()) {
+                    for asset in assets {
+                        let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        let url = asset
+                            .get("browser_download_url")
+                            .and_then(|u| u.as_str())
+                            .unwrap_or("");
+                        if name.ends_with(suffix) && !url.is_empty() {
+                            return Ok(url.to_string());
+                        }
                     }
                 }
             }
         }
-    }
 
-    #[cfg(target_os = "windows")]
-    {
-        Ok("https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-windows-x86_64.zip".into())
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        Ok("https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-amd64.tar.gz".into())
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        Ok("https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-arm64.tar.gz".into())
+        #[cfg(target_os = "windows")]
+        {
+            Ok("https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-windows-x86_64.zip".into())
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            Ok("https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-amd64.tar.gz".into())
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            Ok("https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-arm64.tar.gz".into())
+        }
     }
 }
 

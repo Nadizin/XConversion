@@ -1286,7 +1286,16 @@ pub fn apply_post_action(input: &Path, action: PostConversionAction) -> Result<(
     match action {
         PostConversionAction::None => Ok(()),
         PostConversionAction::MoveToTrash => {
-            trash::delete(input).with_context(|| format!("Falha ao mover para lixeira: {}", input.display()))
+            #[cfg(not(target_os = "android"))]
+            {
+                trash::delete(input)
+                    .with_context(|| format!("Falha ao mover para lixeira: {}", input.display()))
+            }
+            #[cfg(target_os = "android")]
+            {
+                std::fs::remove_file(input)
+                    .with_context(|| format!("Falha ao remover arquivo temporario: {}", input.display()))
+            }
         }
         PostConversionAction::DeleteInput => {
             std::fs::remove_file(input).with_context(|| format!("Falha ao excluir: {}", input.display()))

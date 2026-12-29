@@ -1383,7 +1383,7 @@ impl CompactorState {
         }
 
         // Compact collapsible output options above primary action button
-        let out_chevron = if self.output_options_open { "▴" } else { "▾" };
+        let out_chevron = if self.output_options_open { "-" } else { "+" };
         footer = footer.push(
             button(
                 row![
@@ -2513,7 +2513,7 @@ fn accordion_header<'a, M: 'static + Clone>(
     open: bool,
     on_press: M,
 ) -> Element<'a, M> {
-    let chevron = if open { "▴" } else { "▾" };
+    let chevron = if open { "-" } else { "+" };
     button(
         row![
             text(label).size(12).color(theme::TEXT_PRIMARY),

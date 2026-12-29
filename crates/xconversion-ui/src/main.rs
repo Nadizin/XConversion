@@ -2798,9 +2798,9 @@ impl XConversionApp {
             // Collapsible transforms (Scale / Rotate / Low quality subfolders)
             if !compat.transforms.is_empty() {
                 let chevron = if self.quick_transforms_open {
-                    "▴"
+                    "-"
                 } else {
-                    "▾"
+                    "+"
                 };
                 right_body = right_body.push(
                     button(

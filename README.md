@@ -50,7 +50,30 @@
 
 ## Sobre o Projeto
 
-[![XConversion Screenshot][product-screenshot]](https://github.com/Nadizin/XConversion)
+[![XConversion Presets][product-screenshot]][repo-url]
+
+<details>
+  <summary>Ver mais capturas de tela</summary>
+  <br />
+  <table>
+    <tr>
+      <td align="center">
+        <img src="packaging/assets/screenshot-converter.png" alt="Aba Converter" width="440"><br />
+        <sub><strong>Converter</strong></sub>
+      </td>
+      <td align="center">
+        <img src="packaging/assets/screenshot-compactor.png" alt="Aba Compactor" width="440"><br />
+        <sub><strong>Compactor</strong></sub>
+      </td>
+    </tr>
+    <tr>
+      <td colspan="2" align="center">
+        <img src="packaging/assets/screenshot-settings.png" alt="Aba Configurações" width="600"><br />
+        <sub><strong>Configurações (Geral e Extras &amp; Codecs)</strong></sub>
+      </td>
+    </tr>
+  </table>
+</details>
 
 O **XConversion** é um conversor e compactador universal de arquivos escrito em **Rust**, com interface **AMOLED preto e branco** no Desktop (Windows e Linux, via `iced`) e no Android (via `eframe`/`egui`).
 
@@ -174,3 +197,4 @@ Link do Projeto: [https://github.com/Nadizin/XConversion](https://github.com/Nad
 [android-shield]: https://img.shields.io/badge/Android-3DDC84?style=for-the-badge&logo=android&logoColor=black
 [android-url]: https://developer.android.com/
 [product-screenshot]: packaging/assets/screenshot-ui.png
+[repo-url]: https://github.com/Nadizin/XConversion

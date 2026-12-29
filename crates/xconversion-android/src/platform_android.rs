@@ -284,3 +284,26 @@ pub fn open_downloads() {
         });
     });
 }
+
+pub fn system_language() -> Option<String> {
+    with_app(|app| {
+        with_activity(app, |env, activity| -> jni::errors::Result<Option<String>> {
+            let value =
+                env.call_method(activity, "getSystemLanguage", "()Ljava/lang/String;", &[])?;
+            let obj = value.l()?;
+            if obj.as_raw().is_null() {
+                return Ok(None);
+            }
+            let s = JString::from(obj);
+            let text: String = env.get_string(&s)?.into();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        })
+    })
+    .flatten()
+    .flatten()
+}

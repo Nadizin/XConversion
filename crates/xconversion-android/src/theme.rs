@@ -217,6 +217,74 @@ fn slider_u32(ui: &mut egui::Ui, value: &mut u32, min: u32, max: u32) -> egui::R
     resp
 }
 
+pub fn accordion_button(ui: &mut egui::Ui, label: &str, open: bool) -> egui::Response {
+    let w = ui.available_width().max(120.0);
+    let height = 44.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = if resp.hovered() || resp.is_pointer_button_down_on() {
+            BG_ELEVATED
+        } else {
+            BG_SURFACE
+        };
+        let border = if open || resp.hovered() {
+            BORDER_STRONG
+        } else {
+            BORDER_SUBTLE
+        };
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(13.0),
+            TEXT_PRIMARY,
+        );
+        let text_pos = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+        painter
+            .with_clip_rect(rect.shrink2(Vec2::new(10.0, 2.0)))
+            .galley(text_pos, galley, TEXT_PRIMARY);
+
+        // Vector triangle chevron (avoids missing Unicode glyphs in bundled fonts)
+        let cx = rect.right() - 18.0;
+        let cy = rect.center().y;
+        let half_w = 5.0;
+        let half_h = 3.2;
+        let points = if open {
+            vec![
+                egui::pos2(cx, cy - half_h),
+                egui::pos2(cx - half_w, cy + half_h),
+                egui::pos2(cx + half_w, cy + half_h),
+            ]
+        } else {
+            vec![
+                egui::pos2(cx - half_w, cy - half_h),
+                egui::pos2(cx + half_w, cy - half_h),
+                egui::pos2(cx, cy + half_h),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            points,
+            TEXT_MUTED,
+            Stroke::NONE,
+        ));
+    }
+    resp
+}
+
+pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
+    ui.label(RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
+    if let Some(sub) = subtitle {
+        ui.label(RichText::new(sub).size(11.5).color(TEXT_MUTED));
+    }
+}
+
 pub fn segment_button(
     ui: &mut egui::Ui,
     label: &str,

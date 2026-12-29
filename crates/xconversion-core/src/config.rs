@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::i18n::{AppLanguage, ResolvedLanguage};
 use crate::paths::AppPaths;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,46 +78,82 @@ impl ExtraPackId {
     }
 
     pub fn title(self) -> &'static str {
+        self.title_localized(ResolvedLanguage::PtBr)
+    }
+
+    pub fn title_localized(self, lang: ResolvedLanguage) -> &'static str {
         match self {
-            ExtraPackId::DocumentsText => "Texto, Markdown & Documentos",
-            ExtraPackId::DataStructured => "Dados & Configuracoes",
-            ExtraPackId::Archives => "Arquivos Compactados",
-            ExtraPackId::OfficePdf => "Office & PDF",
+            ExtraPackId::DocumentsText => {
+                lang.pick("Texto, Markdown & Documentos", "Text, Markdown & Documents")
+            }
+            ExtraPackId::DataStructured => {
+                lang.pick("Dados & Configurações", "Data & Configuration")
+            }
+            ExtraPackId::Archives => lang.pick("Arquivos Compactados", "Compressed Archives"),
+            ExtraPackId::OfficePdf => lang.pick("Office & PDF", "Office & PDF"),
         }
     }
 
     pub fn subtitle(self) -> &'static str {
+        self.subtitle_localized(ResolvedLanguage::PtBr)
+    }
+
+    pub fn subtitle_localized(self, lang: ResolvedLanguage) -> &'static str {
         match self {
-            ExtraPackId::DocumentsText => {
-                "Baixa o Pandoc oficial (~40 MB) sob demanda para converter textos e documentos."
-            }
-            ExtraPackId::DataStructured => {
-                "100% nativo em Rust (0 MB extra) — converte arquivos estruturados na hora."
-            }
-            ExtraPackId::Archives => {
-                "100% nativo em Rust (0 MB extra) — reempacota arquivos compactados localmente."
-            }
-            ExtraPackId::OfficePdf => {
-                "Imagem -> PDF nativo em Rust + documentos Office via LibreOffice (winget/sistema)."
-            }
+            ExtraPackId::DocumentsText => lang.pick(
+                "Baixa o Pandoc oficial (~40 MB) sob demanda para converter textos e documentos.",
+                "Downloads official Pandoc (~40 MB) on demand to convert text and documents.",
+            ),
+            ExtraPackId::DataStructured => lang.pick(
+                "100% nativo em Rust (0 MB extra) — converte arquivos estruturados na hora.",
+                "100% native Rust (0 MB extra) — converts structured data files instantly.",
+            ),
+            ExtraPackId::Archives => lang.pick(
+                "100% nativo em Rust (0 MB extra) — reempacota arquivos compactados localmente.",
+                "100% native Rust (0 MB extra) — repacks compressed archives locally.",
+            ),
+            ExtraPackId::OfficePdf => lang.pick(
+                "Imagem → PDF nativo em Rust + documentos Office via LibreOffice (winget/sistema).",
+                "Native Rust Image → PDF + Office documents via LibreOffice (winget/system).",
+            ),
         }
     }
 
     pub fn dependency_label(self) -> &'static str {
+        self.dependency_label_localized(ResolvedLanguage::PtBr)
+    }
+
+    pub fn dependency_label_localized(self, lang: ResolvedLanguage) -> &'static str {
         match self {
-            ExtraPackId::DocumentsText => "Pandoc (~40 MB, download automatico)",
-            ExtraPackId::DataStructured => "Rust Nativo (0 MB)",
-            ExtraPackId::Archives => "Rust Nativo (0 MB)",
-            ExtraPackId::OfficePdf => "LibreOffice (winget no Windows / pacote no Linux)",
+            ExtraPackId::DocumentsText => lang.pick(
+                "Pandoc (~40 MB, download automático)",
+                "Pandoc (~40 MB, automatic download)",
+            ),
+            ExtraPackId::DataStructured => lang.pick("Rust Nativo (0 MB)", "Native Rust (0 MB)"),
+            ExtraPackId::Archives => lang.pick("Rust Nativo (0 MB)", "Native Rust (0 MB)"),
+            ExtraPackId::OfficePdf => lang.pick(
+                "LibreOffice (winget no Windows / pacote no Linux)",
+                "LibreOffice (winget on Windows / package on Linux)",
+            ),
         }
     }
 
     pub fn formats_summary(self) -> &'static str {
+        self.formats_summary_localized(ResolvedLanguage::PtBr)
+    }
+
+    pub fn formats_summary_localized(self, lang: ResolvedLanguage) -> &'static str {
         match self {
             ExtraPackId::DocumentsText => "MD, TXT, HTML, DOCX, EPUB, ODT, RTF, TEX, RST",
             ExtraPackId::DataStructured => "JSON, YAML, TOML, CSV",
-            ExtraPackId::Archives => "ZIP, TAR.GZ, 7Z (entrada inclui TAR/TGZ)",
-            ExtraPackId::OfficePdf => "PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, Imagem -> PDF",
+            ExtraPackId::Archives => lang.pick(
+                "ZIP, TAR.GZ, 7Z (entrada inclui TAR/TGZ)",
+                "ZIP, TAR.GZ, 7Z (input includes TAR/TGZ)",
+            ),
+            ExtraPackId::OfficePdf => lang.pick(
+                "PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, Imagem → PDF",
+                "PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, Image → PDF",
+            ),
         }
     }
 }
@@ -433,11 +470,15 @@ impl EncodingSpeed {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_localized(ResolvedLanguage::En)
+    }
+
+    pub fn label_localized(self, lang: ResolvedLanguage) -> &'static str {
         match self {
-            EncodingSpeed::UltraFast => "UltraFast",
-            EncodingSpeed::Fast => "Fast",
-            EncodingSpeed::Medium => "Medium",
-            EncodingSpeed::Slow => "Slow",
+            EncodingSpeed::UltraFast => lang.pick("Ultrarrápido", "UltraFast"),
+            EncodingSpeed::Fast => lang.pick("Rápido", "Fast"),
+            EncodingSpeed::Medium => lang.pick("Médio", "Medium"),
+            EncodingSpeed::Slow => lang.pick("Lento", "Slow"),
         }
     }
 
@@ -496,8 +537,12 @@ impl PreferredGpuVendor {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_localized(ResolvedLanguage::PtBr)
+    }
+
+    pub fn label_localized(self, lang: ResolvedLanguage) -> &'static str {
         match self {
-            PreferredGpuVendor::Auto => "Auto (Melhor GPU)",
+            PreferredGpuVendor::Auto => lang.pick("Auto (Melhor GPU)", "Auto (Best GPU)"),
             PreferredGpuVendor::Nvidia => "NVIDIA (NVENC)",
             PreferredGpuVendor::Amd => "AMD (AMF / VAAPI)",
             PreferredGpuVendor::Intel => "Intel (QSV / VAAPI)",
@@ -536,8 +581,12 @@ impl Rotation {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_localized(ResolvedLanguage::En)
+    }
+
+    pub fn label_localized(self, lang: ResolvedLanguage) -> &'static str {
         match self {
-            Rotation::None => "None",
+            Rotation::None => lang.pick("Nenhuma", "None"),
             Rotation::Deg90 => "90°",
             Rotation::Deg180 => "180°",
             Rotation::Deg270 => "270°",
@@ -568,10 +617,18 @@ impl PostConversionAction {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_localized(ResolvedLanguage::En)
+    }
+
+    pub fn label_localized(self, lang: ResolvedLanguage) -> &'static str {
         match self {
-            PostConversionAction::None => "None",
-            PostConversionAction::MoveToTrash => "Move input to Recycle Bin",
-            PostConversionAction::DeleteInput => "Delete input file",
+            PostConversionAction::None => lang.pick("Nenhuma", "None"),
+            PostConversionAction::MoveToTrash => {
+                lang.pick("Mover original para a Lixeira", "Move input to Recycle Bin")
+            }
+            PostConversionAction::DeleteInput => {
+                lang.pick("Excluir arquivo original", "Delete input file")
+            }
         }
     }
 }
@@ -741,10 +798,23 @@ impl Preset {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct BatchCompatibility<'a> {
+    pub compatible: Vec<&'a Preset>,
+    pub primary: Vec<&'a Preset>,
+    pub transforms: Vec<&'a Preset>,
+    pub input_extensions: Vec<String>,
+    pub unsupported_extensions: Vec<String>,
+    pub mixed_incompatible: bool,
+    pub suggested_extra_packs: Vec<ExtraPackId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub config_version: u32,
+    #[serde(default)]
+    pub language: AppLanguage,
     pub prefer_gpu: bool,
     #[serde(default)]
     pub preferred_gpu_vendor: PreferredGpuVendor,
@@ -762,6 +832,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             config_version: 6,
+            language: AppLanguage::System,
             prefer_gpu: true,
             preferred_gpu_vendor: PreferredGpuVendor::Auto,
             prefer_managed_ffmpeg: true,
@@ -888,6 +959,129 @@ impl AppConfig {
             .iter()
             .filter(|p| p.enabled && p.matches_extension(ext))
             .collect()
+    }
+
+    pub fn analyze_batch_compatibility(&self, files: &[PathBuf]) -> BatchCompatibility<'_> {
+        if files.is_empty() {
+            return BatchCompatibility {
+                compatible: Vec::new(),
+                primary: Vec::new(),
+                transforms: Vec::new(),
+                input_extensions: Vec::new(),
+                unsupported_extensions: Vec::new(),
+                mixed_incompatible: false,
+                suggested_extra_packs: Vec::new(),
+            };
+        }
+
+        let mut input_extensions: Vec<String> = Vec::new();
+        let mut has_no_extension = false;
+        for f in files {
+            match f.extension().and_then(|e| e.to_str()) {
+                Some(ext) if !ext.is_empty() => {
+                    let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+                    if !input_extensions.contains(&norm) {
+                        input_extensions.push(norm);
+                    }
+                }
+                _ => {
+                    has_no_extension = true;
+                }
+            }
+        }
+        input_extensions.sort();
+
+        let compatible: Vec<&Preset> = self
+            .presets
+            .iter()
+            .filter(|p| p.enabled && files.iter().all(|f| p.matches_path(f)))
+            .collect();
+
+        let mut primary = Vec::new();
+        let mut transforms = Vec::new();
+        for &p in &compatible {
+            if p.folder_path.is_empty() {
+                primary.push(p);
+            } else {
+                transforms.push(p);
+            }
+        }
+
+        let mut unsupported_extensions: Vec<String> = input_extensions
+            .iter()
+            .filter(|ext| {
+                !self
+                    .presets
+                    .iter()
+                    .any(|p| p.enabled && p.matches_extension(ext))
+            })
+            .cloned()
+            .collect();
+        if has_no_extension && !unsupported_extensions.iter().any(|e| e.is_empty()) {
+            unsupported_extensions.push(String::new());
+        }
+
+        let mixed_incompatible =
+            compatible.is_empty() && unsupported_extensions.is_empty() && !has_no_extension;
+
+        let mut suggested_extra_packs = Vec::new();
+        for ext in &unsupported_extensions {
+            if ext.is_empty() {
+                continue;
+            }
+            for &pack in ExtraPackId::ALL {
+                if self.installed_extras.contains(&pack)
+                    || suggested_extra_packs.contains(&pack)
+                {
+                    continue;
+                }
+                if extra_pack_presets(pack)
+                    .iter()
+                    .any(|p| p.matches_extension(ext))
+                {
+                    suggested_extra_packs.push(pack);
+                }
+            }
+        }
+
+        BatchCompatibility {
+            compatible,
+            primary,
+            transforms,
+            input_extensions,
+            unsupported_extensions,
+            mixed_incompatible,
+            suggested_extra_packs,
+        }
+    }
+
+    pub fn recommended_preset_for_batch(
+        &self,
+        files: &[PathBuf],
+        current_id: &str,
+    ) -> Option<String> {
+        let compat = self.analyze_batch_compatibility(files);
+        if compat.compatible.is_empty() {
+            return None;
+        }
+        if compat.compatible.iter().any(|p| p.id == current_id) {
+            return Some(current_id.to_string());
+        }
+        if compat.input_extensions.len() == 1 {
+            let single = &compat.input_extensions[0];
+            if let Some(p) = compat
+                .primary
+                .iter()
+                .find(|p| !p.output_extension.eq_ignore_ascii_case(single))
+            {
+                return Some(p.id.clone());
+            }
+        }
+        compat
+            .primary
+            .first()
+            .or_else(|| compat.compatible.first())
+            .map(|p| p.id.clone())
     }
 }
 
@@ -1551,5 +1745,132 @@ pub fn extra_pack_presets(pack: ExtraPackId) -> Vec<Preset> {
                 PresetBuilder::extra("extra-office-pptx", "To Pptx", OutputFormat::Pptx, pack, slide_inputs).build(),
             ]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_only_allows_image_and_gif_presets() {
+        let cfg = AppConfig::default();
+        let files = vec![PathBuf::from("photo.png")];
+        let compat = cfg.analyze_batch_compatibility(&files);
+
+        assert!(!compat.compatible.is_empty());
+        assert!(!compat.mixed_incompatible);
+        assert!(compat.unsupported_extensions.is_empty());
+        for p in &compat.compatible {
+            assert!(
+                p.category == "Image" || p.output_format == OutputFormat::Gif,
+                "Unexpected preset {} for PNG input",
+                p.id
+            );
+            assert_ne!(p.output_format, OutputFormat::Mp3);
+            assert_ne!(p.output_format, OutputFormat::Mp4);
+            assert_ne!(p.output_format, OutputFormat::Wav);
+        }
+    }
+
+    #[test]
+    fn mp3_only_allows_audio_presets() {
+        let cfg = AppConfig::default();
+        let files = vec![PathBuf::from("track.mp3")];
+        let compat = cfg.analyze_batch_compatibility(&files);
+
+        assert!(!compat.compatible.is_empty());
+        for p in &compat.compatible {
+            assert_eq!(p.category, "Audio", "Unexpected preset {} for MP3", p.id);
+        }
+    }
+
+    #[test]
+    fn mp4_allows_video_and_audio_presets_only() {
+        let cfg = AppConfig::default();
+        let files = vec![PathBuf::from("clip.mp4")];
+        let compat = cfg.analyze_batch_compatibility(&files);
+
+        assert!(!compat.compatible.is_empty());
+        assert!(compat.compatible.iter().any(|p| p.category == "Video"));
+        assert!(compat.compatible.iter().any(|p| p.category == "Audio"));
+        assert!(!compat.compatible.iter().any(|p| p.category == "Image"));
+    }
+
+    #[test]
+    fn multiple_images_share_image_formats() {
+        let cfg = AppConfig::default();
+        let files = vec![PathBuf::from("a.png"), PathBuf::from("b.jpg")];
+        let compat = cfg.analyze_batch_compatibility(&files);
+
+        assert!(!compat.compatible.is_empty());
+        assert_eq!(compat.input_extensions, vec!["jpg", "png"]);
+        assert!(!compat.mixed_incompatible);
+        assert!(compat.compatible.iter().any(|p| p.id == "to-webp"));
+        assert!(!compat.compatible.iter().any(|p| p.id == "to-mp3"));
+    }
+
+    #[test]
+    fn mixed_incompatible_batch_reports_flag() {
+        let cfg = AppConfig::default();
+        let files = vec![PathBuf::from("a.png"), PathBuf::from("b.mp3")];
+        let compat = cfg.analyze_batch_compatibility(&files);
+
+        assert!(compat.compatible.is_empty());
+        assert!(compat.unsupported_extensions.is_empty());
+        assert!(compat.mixed_incompatible);
+    }
+
+    #[test]
+    fn unsupported_docx_suggests_extra_packs() {
+        let cfg = AppConfig::default();
+        let files = vec![PathBuf::from("doc.docx")];
+        let compat = cfg.analyze_batch_compatibility(&files);
+
+        assert!(compat.compatible.is_empty());
+        assert_eq!(compat.unsupported_extensions, vec!["docx"]);
+        assert!(!compat.mixed_incompatible);
+        assert!(compat
+            .suggested_extra_packs
+            .contains(&ExtraPackId::DocumentsText));
+        assert!(compat
+            .suggested_extra_packs
+            .contains(&ExtraPackId::OfficePdf));
+    }
+
+    #[test]
+    fn recommended_preset_skips_same_extension_for_single_png() {
+        let cfg = AppConfig::default();
+        let files = vec![PathBuf::from("photo.png")];
+        let rec = cfg.recommended_preset_for_batch(&files, "to-mp4");
+        assert_eq!(rec.as_deref(), Some("to-webp"));
+    }
+
+    #[test]
+    fn language_resolution_respects_system_and_override() {
+        assert_eq!(
+            AppLanguage::System.resolve_with_system(Some("pt-BR")),
+            ResolvedLanguage::PtBr
+        );
+        assert_eq!(
+            AppLanguage::System.resolve_with_system(Some("pt")),
+            ResolvedLanguage::PtBr
+        );
+        assert_eq!(
+            AppLanguage::System.resolve_with_system(Some("en-US")),
+            ResolvedLanguage::En
+        );
+        assert_eq!(
+            AppLanguage::System.resolve_with_system(None),
+            ResolvedLanguage::En
+        );
+        assert_eq!(
+            AppLanguage::PtBr.resolve_with_system(Some("en-US")),
+            ResolvedLanguage::PtBr
+        );
+        assert_eq!(
+            AppLanguage::En.resolve_with_system(Some("pt-BR")),
+            ResolvedLanguage::En
+        );
     }
 }

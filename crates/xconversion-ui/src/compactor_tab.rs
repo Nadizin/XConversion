@@ -12,18 +12,19 @@ use xcompactor_core::{
     config_for_preset, detect_category, run_batch, types::*, BatchCallbacks, BatchCancelHandle,
 };
 use xconversion_core::converter::format_bytes;
+use xconversion_core::ResolvedLanguage;
 
 use crate::theme;
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
 
-const MODES: [(CompressionPreset, &str, &str); 6] = [
-    (CompressionPreset::Lossless, "Sem perda", "Zero perda"),
-    (CompressionPreset::VisuallyLossless, "Visual intacto", "Alta fidelidade"),
-    (CompressionPreset::Balanced, "Equilibrado", "Uso geral"),
-    (CompressionPreset::HighCompression, "Alta", "Bem menor"),
-    (CompressionPreset::Extreme, "Agressivo", "Redução máxima"),
-    (CompressionPreset::Custom, "Manual", "Por parametro"),
+const MODES: [(CompressionPreset, &str, &str, &str, &str); 6] = [
+    (CompressionPreset::Lossless, "Sem perda", "Zero perda", "Lossless", "Zero loss"),
+    (CompressionPreset::VisuallyLossless, "Visual intacto", "Alta fidelidade", "Visually lossless", "High fidelity"),
+    (CompressionPreset::Balanced, "Equilibrado", "Uso geral", "Balanced", "General use"),
+    (CompressionPreset::HighCompression, "Alta", "Bem menor", "High", "Much smaller"),
+    (CompressionPreset::Extreme, "Agressivo", "Redução máxima", "Aggressive", "Max reduction"),
+    (CompressionPreset::Custom, "Manual", "Por parâmetro", "Custom", "By parameter"),
 ];
 
 const SIZE_LIMIT_ROW1: [(f64, &str); 3] = [
@@ -45,205 +46,218 @@ impl<T: Copy + PartialEq> std::fmt::Display for Opt<T> {
     }
 }
 
-const VIDEO_CONTAINERS: &[Opt<VideoContainer>] = &[
-    Opt { val: VideoContainer::Same, label: "Mesmo" },
-    Opt { val: VideoContainer::Mp4, label: "MP4" },
-    Opt { val: VideoContainer::Mkv, label: "MKV" },
-    Opt { val: VideoContainer::Webm, label: "WebM" },
-    Opt { val: VideoContainer::Mov, label: "MOV" },
-    Opt { val: VideoContainer::Avi, label: "AVI" },
-    Opt { val: VideoContainer::Gif, label: "GIF" },
+fn localize_opts<T: Copy + PartialEq>(
+    items: &[(T, &'static str, &'static str)],
+    lang: ResolvedLanguage,
+) -> Vec<Opt<T>> {
+    items
+        .iter()
+        .map(|&(val, pt, en)| Opt {
+            val,
+            label: lang.pick(pt, en),
+        })
+        .collect()
+}
+
+const VIDEO_CONTAINERS: &[(VideoContainer, &str, &str)] = &[
+    (VideoContainer::Same, "Mesmo", "Same"),
+    (VideoContainer::Mp4, "MP4", "MP4"),
+    (VideoContainer::Mkv, "MKV", "MKV"),
+    (VideoContainer::Webm, "WebM", "WebM"),
+    (VideoContainer::Mov, "MOV", "MOV"),
+    (VideoContainer::Avi, "AVI", "AVI"),
+    (VideoContainer::Gif, "GIF", "GIF"),
 ];
 
-const VIDEO_CODECS: &[Opt<VideoCodec>] = &[
-    Opt { val: VideoCodec::Auto, label: "Auto (H.264)" },
-    Opt { val: VideoCodec::H264, label: "H.264 (AVC)" },
-    Opt { val: VideoCodec::H265, label: "H.265 (HEVC)" },
-    Opt { val: VideoCodec::Av1, label: "AV1 (SVT-AV1)" },
-    Opt { val: VideoCodec::Vp9, label: "VP9" },
-    Opt { val: VideoCodec::Copy, label: "Copiar (Remux)" },
-    Opt { val: VideoCodec::Gif, label: "GIF (palette)" },
+const VIDEO_CODECS: &[(VideoCodec, &str, &str)] = &[
+    (VideoCodec::Auto, "Auto (H.264)", "Auto (H.264)"),
+    (VideoCodec::H264, "H.264 (AVC)", "H.264 (AVC)"),
+    (VideoCodec::H265, "H.265 (HEVC)", "H.265 (HEVC)"),
+    (VideoCodec::Av1, "AV1 (SVT-AV1)", "AV1 (SVT-AV1)"),
+    (VideoCodec::Vp9, "VP9", "VP9"),
+    (VideoCodec::Copy, "Copiar (Remux)", "Copy (Remux)"),
+    (VideoCodec::Gif, "GIF (palette)", "GIF (palette)"),
 ];
 
-const VIDEO_RATE_MODES: &[Opt<VideoRateMode>] = &[
-    Opt { val: VideoRateMode::Crf, label: "Qualidade (CRF)" },
-    Opt { val: VideoRateMode::BitrateKbps, label: "Bitrate (kbps)" },
-    Opt { val: VideoRateMode::Lossless, label: "Sem perda" },
+const VIDEO_RATE_MODES: &[(VideoRateMode, &str, &str)] = &[
+    (VideoRateMode::Crf, "Qualidade (CRF)", "Quality (CRF)"),
+    (VideoRateMode::BitrateKbps, "Bitrate (kbps)", "Bitrate (kbps)"),
+    (VideoRateMode::Lossless, "Sem perda", "Lossless"),
 ];
 
-const VIDEO_RESOLUTIONS: &[Opt<VideoResolution>] = &[
-    Opt { val: VideoResolution::Original, label: "Original" },
-    Opt { val: VideoResolution::P2160, label: "4K (2160p)" },
-    Opt { val: VideoResolution::P1440, label: "1440p" },
-    Opt { val: VideoResolution::P1080, label: "1080p" },
-    Opt { val: VideoResolution::P720, label: "720p" },
-    Opt { val: VideoResolution::P480, label: "480p" },
-    Opt { val: VideoResolution::P360, label: "360p" },
-    Opt { val: VideoResolution::Custom, label: "Personalizada" },
+const VIDEO_RESOLUTIONS: &[(VideoResolution, &str, &str)] = &[
+    (VideoResolution::Original, "Original", "Original"),
+    (VideoResolution::P2160, "4K (2160p)", "4K (2160p)"),
+    (VideoResolution::P1440, "1440p", "1440p"),
+    (VideoResolution::P1080, "1080p", "1080p"),
+    (VideoResolution::P720, "720p", "720p"),
+    (VideoResolution::P480, "480p", "480p"),
+    (VideoResolution::P360, "360p", "360p"),
+    (VideoResolution::Custom, "Personalizada", "Custom"),
 ];
 
-const HW_ACCELS: &[Opt<HwAccel>] = &[
-    Opt { val: HwAccel::Auto, label: "Auto" },
-    Opt { val: HwAccel::Cpu, label: "CPU" },
-    Opt { val: HwAccel::Nvenc, label: "NVIDIA NVENC" },
-    Opt { val: HwAccel::Amf, label: "AMD AMF" },
-    Opt { val: HwAccel::Qsv, label: "Intel QSV" },
-    Opt { val: HwAccel::Vaapi, label: "VAAPI (Linux)" },
+const HW_ACCELS: &[(HwAccel, &str, &str)] = &[
+    (HwAccel::Auto, "Auto", "Auto"),
+    (HwAccel::Cpu, "CPU", "CPU"),
+    (HwAccel::Nvenc, "NVIDIA NVENC", "NVIDIA NVENC"),
+    (HwAccel::Amf, "AMD AMF", "AMD AMF"),
+    (HwAccel::Qsv, "Intel QSV", "Intel QSV"),
+    (HwAccel::Vaapi, "VAAPI (Linux)", "VAAPI (Linux)"),
 ];
 
-const VIDEO_SPEEDS: &[Opt<VideoSpeedPreset>] = &[
-    Opt { val: VideoSpeedPreset::Ultrafast, label: "ultrafast" },
-    Opt { val: VideoSpeedPreset::Superfast, label: "superfast" },
-    Opt { val: VideoSpeedPreset::Veryfast, label: "veryfast" },
-    Opt { val: VideoSpeedPreset::Faster, label: "faster" },
-    Opt { val: VideoSpeedPreset::Fast, label: "fast" },
-    Opt { val: VideoSpeedPreset::Medium, label: "medium" },
-    Opt { val: VideoSpeedPreset::Slow, label: "slow" },
-    Opt { val: VideoSpeedPreset::Slower, label: "slower" },
-    Opt { val: VideoSpeedPreset::Veryslow, label: "veryslow" },
+const VIDEO_SPEEDS: &[(VideoSpeedPreset, &str, &str)] = &[
+    (VideoSpeedPreset::Ultrafast, "ultrafast", "ultrafast"),
+    (VideoSpeedPreset::Superfast, "superfast", "superfast"),
+    (VideoSpeedPreset::Veryfast, "veryfast", "veryfast"),
+    (VideoSpeedPreset::Faster, "faster", "faster"),
+    (VideoSpeedPreset::Fast, "fast", "fast"),
+    (VideoSpeedPreset::Medium, "medium", "medium"),
+    (VideoSpeedPreset::Slow, "slow", "slow"),
+    (VideoSpeedPreset::Slower, "slower", "slower"),
+    (VideoSpeedPreset::Veryslow, "veryslow", "veryslow"),
 ];
 
-const VIDEO_FPS: &[Opt<VideoFps>] = &[
-    Opt { val: VideoFps::Original, label: "Original" },
-    Opt { val: VideoFps::Fps60, label: "60 fps" },
-    Opt { val: VideoFps::Fps30, label: "30 fps" },
-    Opt { val: VideoFps::Fps24, label: "24 fps" },
-    Opt { val: VideoFps::Fps15, label: "15 fps" },
+const VIDEO_FPS: &[(VideoFps, &str, &str)] = &[
+    (VideoFps::Original, "Original", "Original"),
+    (VideoFps::Fps60, "60 fps", "60 fps"),
+    (VideoFps::Fps30, "30 fps", "30 fps"),
+    (VideoFps::Fps24, "24 fps", "24 fps"),
+    (VideoFps::Fps15, "15 fps", "15 fps"),
 ];
 
-const VIDEO_PIX_FMTS: &[Opt<VideoPixelFormat>] = &[
-    Opt { val: VideoPixelFormat::Original, label: "Original" },
-    Opt { val: VideoPixelFormat::Yuv420p, label: "8-bit (yuv420p)" },
-    Opt { val: VideoPixelFormat::Yuv420p10le, label: "10-bit (yuv420p10le)" },
+const VIDEO_PIX_FMTS: &[(VideoPixelFormat, &str, &str)] = &[
+    (VideoPixelFormat::Original, "Original", "Original"),
+    (VideoPixelFormat::Yuv420p, "8-bit (yuv420p)", "8-bit (yuv420p)"),
+    (VideoPixelFormat::Yuv420p10le, "10-bit (yuv420p10le)", "10-bit (yuv420p10le)"),
 ];
 
-const VIDEO_AUDIO_CODECS: &[Opt<VideoAudioCodec>] = &[
-    Opt { val: VideoAudioCodec::Copy, label: "Copiar" },
-    Opt { val: VideoAudioCodec::Aac, label: "AAC" },
-    Opt { val: VideoAudioCodec::Opus, label: "Opus" },
-    Opt { val: VideoAudioCodec::Mp3, label: "MP3" },
-    Opt { val: VideoAudioCodec::Flac, label: "FLAC" },
-    Opt { val: VideoAudioCodec::None, label: "Remover áudio" },
+const VIDEO_AUDIO_CODECS: &[(VideoAudioCodec, &str, &str)] = &[
+    (VideoAudioCodec::Copy, "Copiar", "Copy"),
+    (VideoAudioCodec::Aac, "AAC", "AAC"),
+    (VideoAudioCodec::Opus, "Opus", "Opus"),
+    (VideoAudioCodec::Mp3, "MP3", "MP3"),
+    (VideoAudioCodec::Flac, "FLAC", "FLAC"),
+    (VideoAudioCodec::None, "Remover áudio", "Remove audio"),
 ];
 
-const VIDEO_AUDIO_BITRATES: &[Opt<u32>] = &[
-    Opt { val: 64, label: "64k" },
-    Opt { val: 96, label: "96k" },
-    Opt { val: 128, label: "128k" },
-    Opt { val: 160, label: "160k" },
-    Opt { val: 192, label: "192k" },
-    Opt { val: 256, label: "256k" },
-    Opt { val: 320, label: "320k" },
+const VIDEO_AUDIO_BITRATES: &[(u32, &str, &str)] = &[
+    (64, "64k", "64k"),
+    (96, "96k", "96k"),
+    (128, "128k", "128k"),
+    (160, "160k", "160k"),
+    (192, "192k", "192k"),
+    (256, "256k", "256k"),
+    (320, "320k", "320k"),
 ];
 
-const IMAGE_FORMATS: &[Opt<ImageOutputFormat>] = &[
-    Opt { val: ImageOutputFormat::Same, label: "Mesmo" },
-    Opt { val: ImageOutputFormat::Webp, label: "WebP" },
-    Opt { val: ImageOutputFormat::Avif, label: "AVIF" },
-    Opt { val: ImageOutputFormat::Jpeg, label: "JPEG" },
-    Opt { val: ImageOutputFormat::Png, label: "PNG" },
-    Opt { val: ImageOutputFormat::Png8, label: "PNG-8 (quantizado)" },
-    Opt { val: ImageOutputFormat::Qoi, label: "QOI" },
-    Opt { val: ImageOutputFormat::Tiff, label: "TIFF" },
-    Opt { val: ImageOutputFormat::Bmp, label: "BMP" },
-    Opt { val: ImageOutputFormat::Ico, label: "ICO" },
+const IMAGE_FORMATS: &[(ImageOutputFormat, &str, &str)] = &[
+    (ImageOutputFormat::Same, "Mesmo", "Same"),
+    (ImageOutputFormat::Webp, "WebP", "WebP"),
+    (ImageOutputFormat::Avif, "AVIF", "AVIF"),
+    (ImageOutputFormat::Jpeg, "JPEG", "JPEG"),
+    (ImageOutputFormat::Png, "PNG", "PNG"),
+    (ImageOutputFormat::Png8, "PNG-8 (quantizado)", "PNG-8 (quantized)"),
+    (ImageOutputFormat::Qoi, "QOI", "QOI"),
+    (ImageOutputFormat::Tiff, "TIFF", "TIFF"),
+    (ImageOutputFormat::Bmp, "BMP", "BMP"),
+    (ImageOutputFormat::Ico, "ICO", "ICO"),
 ];
 
-const IMAGE_RESIZE_MODES: &[Opt<ImageResizeMode>] = &[
-    Opt { val: ImageResizeMode::None, label: "Manter original" },
-    Opt { val: ImageResizeMode::Percentage, label: "Porcentagem" },
-    Opt { val: ImageResizeMode::MaxDimensions, label: "Dimensão máxima" },
+const IMAGE_RESIZE_MODES: &[(ImageResizeMode, &str, &str)] = &[
+    (ImageResizeMode::None, "Manter original", "Keep original"),
+    (ImageResizeMode::Percentage, "Porcentagem", "Percentage"),
+    (ImageResizeMode::MaxDimensions, "Dimensão máxima", "Max dimensions"),
 ];
 
-const OXIPNG_LEVELS: &[Opt<u8>] = &[
-    Opt { val: 0, label: "0" },
-    Opt { val: 1, label: "1" },
-    Opt { val: 2, label: "2" },
-    Opt { val: 3, label: "3" },
-    Opt { val: 4, label: "4" },
-    Opt { val: 5, label: "5" },
-    Opt { val: 6, label: "6" },
+const OXIPNG_LEVELS: &[(u8, &str, &str)] = &[
+    (0, "0", "0"),
+    (1, "1", "1"),
+    (2, "2", "2"),
+    (3, "3", "3"),
+    (4, "4", "4"),
+    (5, "5", "5"),
+    (6, "6", "6"),
 ];
 
-const AVIF_SPEEDS: &[Opt<u8>] = &[
-    Opt { val: 1, label: "1" },
-    Opt { val: 2, label: "2" },
-    Opt { val: 3, label: "3" },
-    Opt { val: 4, label: "4" },
-    Opt { val: 5, label: "5" },
-    Opt { val: 6, label: "6" },
-    Opt { val: 7, label: "7" },
-    Opt { val: 8, label: "8" },
-    Opt { val: 9, label: "9" },
-    Opt { val: 10, label: "10" },
+const AVIF_SPEEDS: &[(u8, &str, &str)] = &[
+    (1, "1", "1"),
+    (2, "2", "2"),
+    (3, "3", "3"),
+    (4, "4", "4"),
+    (5, "5", "5"),
+    (6, "6", "6"),
+    (7, "7", "7"),
+    (8, "8", "8"),
+    (9, "9", "9"),
+    (10, "10", "10"),
 ];
 
-const AUDIO_FORMATS: &[Opt<AudioOutputFormat>] = &[
-    Opt { val: AudioOutputFormat::Same, label: "Mesmo" },
-    Opt { val: AudioOutputFormat::Opus, label: "Opus" },
-    Opt { val: AudioOutputFormat::Mp3, label: "MP3" },
-    Opt { val: AudioOutputFormat::Aac, label: "AAC (M4A)" },
-    Opt { val: AudioOutputFormat::Flac, label: "FLAC (lossless)" },
-    Opt { val: AudioOutputFormat::Ogg, label: "OGG Vorbis" },
-    Opt { val: AudioOutputFormat::Wav, label: "WAV" },
+const AUDIO_FORMATS: &[(AudioOutputFormat, &str, &str)] = &[
+    (AudioOutputFormat::Same, "Mesmo", "Same"),
+    (AudioOutputFormat::Opus, "Opus", "Opus"),
+    (AudioOutputFormat::Mp3, "MP3", "MP3"),
+    (AudioOutputFormat::Aac, "AAC (M4A)", "AAC (M4A)"),
+    (AudioOutputFormat::Flac, "FLAC (lossless)", "FLAC (lossless)"),
+    (AudioOutputFormat::Ogg, "OGG Vorbis", "OGG Vorbis"),
+    (AudioOutputFormat::Wav, "WAV", "WAV"),
 ];
 
-const AUDIO_BITRATES: &[Opt<u32>] = &[
-    Opt { val: 32, label: "32 kbps" },
-    Opt { val: 48, label: "48 kbps" },
-    Opt { val: 64, label: "64 kbps" },
-    Opt { val: 96, label: "96 kbps" },
-    Opt { val: 128, label: "128 kbps" },
-    Opt { val: 160, label: "160 kbps" },
-    Opt { val: 192, label: "192 kbps" },
-    Opt { val: 256, label: "256 kbps" },
-    Opt { val: 320, label: "320 kbps" },
+const AUDIO_BITRATES: &[(u32, &str, &str)] = &[
+    (32, "32 kbps", "32 kbps"),
+    (48, "48 kbps", "48 kbps"),
+    (64, "64 kbps", "64 kbps"),
+    (96, "96 kbps", "96 kbps"),
+    (128, "128 kbps", "128 kbps"),
+    (160, "160 kbps", "160 kbps"),
+    (192, "192 kbps", "192 kbps"),
+    (256, "256 kbps", "256 kbps"),
+    (320, "320 kbps", "320 kbps"),
 ];
 
-const AUDIO_CHANNELS: &[Opt<AudioChannels>] = &[
-    Opt { val: AudioChannels::Original, label: "Original" },
-    Opt { val: AudioChannels::Mono, label: "Mono" },
-    Opt { val: AudioChannels::Stereo, label: "Stereo" },
+const AUDIO_CHANNELS: &[(AudioChannels, &str, &str)] = &[
+    (AudioChannels::Original, "Original", "Original"),
+    (AudioChannels::Mono, "Mono", "Mono"),
+    (AudioChannels::Stereo, "Stereo", "Stereo"),
 ];
 
-const AUDIO_SAMPLE_RATES: &[Opt<AudioSampleRate>] = &[
-    Opt { val: AudioSampleRate::Original, label: "Original" },
-    Opt { val: AudioSampleRate::Hz48000, label: "48 kHz" },
-    Opt { val: AudioSampleRate::Hz44100, label: "44.1 kHz" },
-    Opt { val: AudioSampleRate::Hz24000, label: "24 kHz" },
+const AUDIO_SAMPLE_RATES: &[(AudioSampleRate, &str, &str)] = &[
+    (AudioSampleRate::Original, "Original", "Original"),
+    (AudioSampleRate::Hz48000, "48 kHz", "48 kHz"),
+    (AudioSampleRate::Hz44100, "44.1 kHz", "44.1 kHz"),
+    (AudioSampleRate::Hz24000, "24 kHz", "24 kHz"),
 ];
 
-const PDF_MODES: &[Opt<PdfMode>] = &[
-    Opt { val: PdfMode::Lossless, label: "Sem perda (streams)" },
-    Opt { val: PdfMode::Balanced, label: "Equilibrado (72%)" },
-    Opt { val: PdfMode::High, label: "Alta (52%)" },
-    Opt { val: PdfMode::Extreme, label: "Agressivo (30% P&B)" },
-    Opt { val: PdfMode::Custom, label: "Manual" },
+const PDF_MODES: &[(PdfMode, &str, &str)] = &[
+    (PdfMode::Lossless, "Sem perda (streams)", "Lossless (streams)"),
+    (PdfMode::Balanced, "Equilibrado (72%)", "Balanced (72%)"),
+    (PdfMode::High, "Alta (52%)", "High (52%)"),
+    (PdfMode::Extreme, "Agressivo (30% P&B)", "Aggressive (30% B&W)"),
+    (PdfMode::Custom, "Manual", "Custom"),
 ];
 
-const ARCHIVE_FORMATS: &[Opt<ArchiveFormat>] = &[
-    Opt { val: ArchiveFormat::Zst, label: "Zstandard (.zst)" },
-    Opt { val: ArchiveFormat::Sevenz, label: "7-Zip LZMA2 (.7z)" },
-    Opt { val: ArchiveFormat::Zip, label: "ZIP (.zip)" },
-    Opt { val: ArchiveFormat::Xz, label: "XZ / LZMA (.xz)" },
-    Opt { val: ArchiveFormat::Br, label: "Brotli (.br)" },
-    Opt { val: ArchiveFormat::Gz, label: "Gzip (.gz)" },
-    Opt { val: ArchiveFormat::Bz2, label: "BZip2 (.bz2)" },
-    Opt { val: ArchiveFormat::TarZst, label: "TAR + Zstd (.tar.zst)" },
-    Opt { val: ArchiveFormat::TarXz, label: "TAR + XZ (.tar.xz)" },
-    Opt { val: ArchiveFormat::TarGz, label: "TAR + Gzip (.tar.gz)" },
+const ARCHIVE_FORMATS: &[(ArchiveFormat, &str, &str)] = &[
+    (ArchiveFormat::Zst, "Zstandard (.zst)", "Zstandard (.zst)"),
+    (ArchiveFormat::Sevenz, "7-Zip LZMA2 (.7z)", "7-Zip LZMA2 (.7z)"),
+    (ArchiveFormat::Zip, "ZIP (.zip)", "ZIP (.zip)"),
+    (ArchiveFormat::Xz, "XZ / LZMA (.xz)", "XZ / LZMA (.xz)"),
+    (ArchiveFormat::Br, "Brotli (.br)", "Brotli (.br)"),
+    (ArchiveFormat::Gz, "Gzip (.gz)", "Gzip (.gz)"),
+    (ArchiveFormat::Bz2, "BZip2 (.bz2)", "BZip2 (.bz2)"),
+    (ArchiveFormat::TarZst, "TAR + Zstd (.tar.zst)", "TAR + Zstd (.tar.zst)"),
+    (ArchiveFormat::TarXz, "TAR + XZ (.tar.xz)", "TAR + XZ (.tar.xz)"),
+    (ArchiveFormat::TarGz, "TAR + Gzip (.tar.gz)", "TAR + Gzip (.tar.gz)"),
 ];
 
-const ZIP_METHODS: &[Opt<ZipMethod>] = &[
-    Opt { val: ZipMethod::Zstd, label: "Zstd" },
-    Opt { val: ZipMethod::Deflate, label: "Deflate" },
-    Opt { val: ZipMethod::Bzip2, label: "BZip2" },
-    Opt { val: ZipMethod::Store, label: "Store" },
+const ZIP_METHODS: &[(ZipMethod, &str, &str)] = &[
+    (ZipMethod::Zstd, "Zstd", "Zstd"),
+    (ZipMethod::Deflate, "Deflate", "Deflate"),
+    (ZipMethod::Bzip2, "BZip2", "BZip2"),
+    (ZipMethod::Store, "Store", "Store"),
 ];
 
-const ARCHIVE_BUNDLE_MODES: &[Opt<ArchiveBundleMode>] = &[
-    Opt { val: ArchiveBundleMode::Individual, label: "Um por arquivo" },
-    Opt { val: ArchiveBundleMode::SingleArchive, label: "Pacote único" },
+const ARCHIVE_BUNDLE_MODES: &[(ArchiveBundleMode, &str, &str)] = &[
+    (ArchiveBundleMode::Individual, "Um por arquivo", "One per file"),
+    (ArchiveBundleMode::SingleArchive, "Pacote único", "Single archive"),
 ];
 
 #[derive(Debug, Clone)]
@@ -520,7 +534,7 @@ impl CompactorState {
         self.pdf_max_dim_text = self.config.pdf.max_image_dimension.to_string();
     }
 
-    pub fn apply_signal(&mut self, sig: CompactorSignal) -> Option<String> {
+    pub fn apply_signal(&mut self, sig: CompactorSignal, lang: ResolvedLanguage) -> Option<String> {
         match sig {
             CompactorSignal::Progress(prog) => {
                 if let Some(item) = self.queue.iter_mut().find(|i| i.id == prog.id) {
@@ -539,7 +553,9 @@ impl CompactorState {
                     item.output_size = Some(res.compressed_size);
                     item.saved_percent = Some(res.saved_percent);
                     item.error = res.error;
-                    item.stage = res.message.unwrap_or_else(|| "Concluído".into());
+                    item.stage = res
+                        .message
+                        .unwrap_or_else(|| lang.pick("Concluído", "Done").into());
                     item.speed = None;
                 }
                 None
@@ -548,18 +564,31 @@ impl CompactorState {
                 self.is_running = false;
                 self.cancel_handle = None;
                 let saved = if summary.total_saved_bytes >= 0 {
-                    format!(
-                        "economizou {} ({:.1}%)",
-                        format_bytes(summary.total_saved_bytes as u64),
-                        summary.total_saved_percent
-                    )
+                    match lang {
+                        ResolvedLanguage::PtBr => format!(
+                            "economizou {} ({:.1}%)",
+                            format_bytes(sum_bytes(&summary)),
+                            summary.total_saved_percent
+                        ),
+                        ResolvedLanguage::En => format!(
+                            "saved {} ({:.1}%)",
+                            format_bytes(sum_bytes(&summary)),
+                            summary.total_saved_percent
+                        ),
+                    }
                 } else {
-                    "sem reducao liquida".into()
+                    lang.pick("sem redução líquida", "no net reduction").into()
                 };
-                let banner = Some(format!(
-                    "Compactação concluída: {} ok, {} mantidos, {} erros — {saved}.",
-                    summary.succeeded, summary.skipped, summary.failed
-                ));
+                let banner = Some(match lang {
+                    ResolvedLanguage::PtBr => format!(
+                        "Compactação concluída: {} ok, {} mantidos, {} erros — {saved}.",
+                        summary.succeeded, summary.skipped, summary.failed
+                    ),
+                    ResolvedLanguage::En => format!(
+                        "Compression complete: {} ok, {} kept, {} errors — {saved}.",
+                        summary.succeeded, summary.skipped, summary.failed
+                    ),
+                });
                 self.last_summary = Some(summary);
                 banner
             }
@@ -577,13 +606,20 @@ impl CompactorState {
         msg: CompactorMsg,
         ffmpeg_path: Option<PathBuf>,
         app_hw: HwAccel,
+        lang: ResolvedLanguage,
     ) -> (Task<CompactorMsg>, Option<String>) {
         match msg {
             CompactorMsg::PickFiles => {
+                let title = lang
+                    .pick(
+                        "Selecionar arquivos para compactar",
+                        "Select files to compress",
+                    )
+                    .to_string();
                 let task = Task::perform(
-                    async {
+                    async move {
                         let picked = rfd::AsyncFileDialog::new()
-                            .set_title("Selecionar arquivos para compactar")
+                            .set_title(&title)
                             .pick_files()
                             .await;
                         let Some(handles) = picked else {
@@ -609,10 +645,13 @@ impl CompactorState {
                 return (task, None);
             }
             CompactorMsg::PickFolder => {
+                let title = lang
+                    .pick("Selecionar pasta para compactar", "Select folder to compress")
+                    .to_string();
                 let task = Task::perform(
-                    async {
+                    async move {
                         let picked = rfd::AsyncFileDialog::new()
-                            .set_title("Selecionar pasta para compactar")
+                            .set_title(&title)
                             .pick_folder()
                             .await;
                         let Some(handle) = picked else {
@@ -985,10 +1024,13 @@ impl CompactorState {
             CompactorMsg::ToggleOverwrite(v) => self.config.overwrite = v,
             CompactorMsg::SuffixChanged(s) => self.config.output_suffix = s,
             CompactorMsg::PickOutputDir => {
+                let title = lang
+                    .pick("Escolher pasta de saída", "Choose output folder")
+                    .to_string();
                 let task = Task::perform(
-                    async {
+                    async move {
                         rfd::AsyncFileDialog::new()
-                            .set_title("Escolher pasta de saida")
+                            .set_title(&title)
                             .pick_folder()
                             .await
                             .map(|h| h.path().to_path_buf())
@@ -1019,7 +1061,7 @@ impl CompactorState {
                 for item in &mut self.queue {
                     item.status = JobStatus::Queued;
                     item.percent = 0.0;
-                    item.stage = "Na fila".into();
+                    item.stage = lang.pick("Na fila", "Queued").into();
                     item.speed = None;
                     item.output_path = None;
                     item.output_size = None;
@@ -1047,13 +1089,19 @@ impl CompactorState {
                     let summary = run_batch(items, cfg, cancel, callbacks).await;
                     let _ = tx.send(CompactorSignal::BatchDone(summary));
                 });
-                return (Task::none(), Some("Compactação iniciada...".into()));
+                return (
+                    Task::none(),
+                    Some(lang.pick("Compactação iniciada...", "Compression started...").into()),
+                );
             }
             CompactorMsg::Cancel => {
                 if let Some(handle) = &self.cancel_handle {
                     handle.cancel_all();
                 }
-                return (Task::none(), Some("Cancelando compactação...".into()));
+                return (
+                    Task::none(),
+                    Some(lang.pick("Cancelando compactação...", "Canceling compression...").into()),
+                );
             }
         }
         (Task::none(), None)
@@ -1147,11 +1195,12 @@ impl CompactorState {
 
     pub fn view_popup_items<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let mut col = column![].spacing(8);
         for item in &self.queue {
-            col = col.push(self.view_queue_item(item, false, wrap));
+            col = col.push(self.view_queue_item(item, false, lang, wrap));
         }
         theme::vscroll(col).into()
     }
@@ -1160,11 +1209,12 @@ impl CompactorState {
         &self,
         ffmpeg_ready: bool,
         app_hw: HwAccel,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
-        let mode_bar = self.view_mode_bar(wrap);
-        let left = self.view_queue_column(wrap);
-        let right = self.view_config_column(ffmpeg_ready, app_hw, wrap);
+        let mode_bar = self.view_mode_bar(lang, wrap);
+        let left = self.view_queue_column(lang, wrap);
+        let right = self.view_config_column(ffmpeg_ready, app_hw, lang, wrap);
 
         column![
             mode_bar,
@@ -1178,13 +1228,14 @@ impl CompactorState {
 
     fn view_mode_bar<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
-        let mut r = row![text("Modo").size(12).color(theme::TEXT_MUTED)]
+        let mut r = row![text(lang.pick("Modo", "Mode")).size(12).color(theme::TEXT_MUTED)]
             .spacing(8)
             .align_y(Alignment::Center);
 
-        for (preset, title, sub) in MODES {
+        for (preset, pt_title, pt_sub, en_title, en_sub) in MODES {
             let active = self.config.preset == preset;
             let (title_c, sub_c) = if active {
                 (theme::BG_PURE_BLACK, Color::from_rgb(0.28, 0.28, 0.28))
@@ -1194,8 +1245,8 @@ impl CompactorState {
             r = r.push(
                 button(
                     column![
-                        text(title).size(12).color(title_c),
-                        text(sub).size(10).color(sub_c),
+                        text(lang.pick(pt_title, en_title)).size(12).color(title_c),
+                        text(lang.pick(pt_sub, en_sub)).size(10).color(sub_c),
                     ]
                     .spacing(1),
                 )
@@ -1215,19 +1266,20 @@ impl CompactorState {
 
     fn view_queue_column<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let top_bar = row![
-            button(text("+ Arquivos").size(12))
+            button(text(lang.pick("+ Arquivos", "+ Files")).size(12))
                 .padding([6, 12])
                 .style(theme::ghost_button)
                 .on_press(wrap(CompactorMsg::PickFiles)),
-            button(text("+ Pasta").size(12))
+            button(text(lang.pick("+ Pasta", "+ Folder")).size(12))
                 .padding([6, 12])
                 .style(theme::ghost_button)
                 .on_press(wrap(CompactorMsg::PickFolder)),
             Space::with_width(Length::Fill),
-            button(text("Limpar").size(12))
+            button(text(lang.pick("Limpar", "Clear")).size(12))
                 .padding([6, 12])
                 .style(theme::ghost_button)
                 .on_press(wrap(CompactorMsg::ClearQueue)),
@@ -1237,9 +1289,13 @@ impl CompactorState {
 
         let total_size: u64 = self.queue.iter().map(|i| i.size_bytes).sum();
         let queue_header = row![
-            text(format!("Fila ({})", self.queue.len()))
-                .size(13)
-                .color(theme::TEXT_PRIMARY),
+            text(format!(
+                "{} ({})",
+                lang.pick("Fila", "Queue"),
+                self.queue.len()
+            ))
+            .size(13)
+            .color(theme::TEXT_PRIMARY),
             Space::with_width(Length::Fill),
             text(format_bytes(total_size))
                 .size(11)
@@ -1250,12 +1306,18 @@ impl CompactorState {
         let list: Element<'_, M> = if self.queue.is_empty() {
             container(
                 column![
-                    text("Arraste arquivos aqui ou clique em + Arquivos")
-                        .size(13)
-                        .color(theme::TEXT_MUTED),
-                    text("Suporta vídeo, imagem, áudio, PDF, documentos e arquivos compactados")
-                        .size(11)
-                        .color(theme::TEXT_MUTED),
+                    text(lang.pick(
+                        "Arraste arquivos aqui ou clique em + Arquivos",
+                        "Drag files here or click + Files"
+                    ))
+                    .size(13)
+                    .color(theme::TEXT_MUTED),
+                    text(lang.pick(
+                        "Suporta vídeo, imagem, áudio, PDF, documentos e arquivos compactados.",
+                        "Supports video, image, audio, PDF, documents, and archives."
+                    ))
+                    .size(11)
+                    .color(theme::TEXT_MUTED),
                 ]
                 .spacing(6)
                 .align_x(Alignment::Center),
@@ -1268,7 +1330,7 @@ impl CompactorState {
         } else {
             let mut col = column![].spacing(6);
             for item in &self.queue {
-                col = col.push(self.view_queue_item(item, true, wrap));
+                col = col.push(self.view_queue_item(item, true, lang, wrap));
             }
             theme::vscroll(col).into()
         };
@@ -1284,13 +1346,18 @@ impl CompactorState {
             } else {
                 format!("+{}", format_bytes(sum.total_saved_bytes.unsigned_abs()))
             };
-            let mut sum_row = row![
-                text(format!(
+            let summary_label = match lang {
+                ResolvedLanguage::PtBr => format!(
                     "Resumo: {} ok  •  {} mantidos  •  {} erro",
                     sum.succeeded, sum.skipped, sum.failed
-                ))
-                .size(11)
-                .color(theme::TEXT_MUTED),
+                ),
+                ResolvedLanguage::En => format!(
+                    "Summary: {} ok  •  {} kept  •  {} failed",
+                    sum.succeeded, sum.skipped, sum.failed
+                ),
+            };
+            let mut sum_row = row![
+                text(summary_label).size(11).color(theme::TEXT_MUTED),
                 Space::with_width(Length::Fill),
                 text(saved_txt).size(12).color(theme::ACCENT_OK),
             ]
@@ -1299,7 +1366,7 @@ impl CompactorState {
 
             if let Some(first_out) = self.first_output_path() {
                 sum_row = sum_row.push(
-                    button(text("Abrir pasta").size(11))
+                    button(text(lang.pick("Abrir pasta", "Open folder")).size(11))
                         .padding([3, 9])
                         .style(theme::ghost_button)
                         .on_press(wrap(CompactorMsg::OpenOutputFolder(first_out))),
@@ -1319,7 +1386,9 @@ impl CompactorState {
         footer = footer.push(
             button(
                 row![
-                    text("Opções de saída").size(12).color(theme::TEXT_MUTED),
+                    text(lang.pick("Opções de saída", "Output options"))
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
                     Space::with_width(Length::Fill),
                     text(out_chevron).size(12).color(theme::TEXT_MUTED),
                 ]
@@ -1337,23 +1406,34 @@ impl CompactorState {
                 .output_dir
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Mesma pasta do original");
+                .unwrap_or_else(|| lang.pick("Mesma pasta do original", "Same folder as original"));
 
             footer = footer.push(
                 container(
                     column![
-                        checkbox("Manter original se não diminuir", self.config.keep_smaller_only)
-                            .size(14)
-                            .text_size(12)
-                            .style(theme::amoled_checkbox)
-                            .on_toggle(move |v| wrap(CompactorMsg::ToggleKeepSmaller(v))),
-                        checkbox("Sobrescrever existentes", self.config.overwrite)
-                            .size(14)
-                            .text_size(12)
-                            .style(theme::amoled_checkbox)
-                            .on_toggle(move |v| wrap(CompactorMsg::ToggleOverwrite(v))),
+                        checkbox(
+                            lang.pick(
+                                "Manter original se não diminuir",
+                                "Keep original if not smaller"
+                            ),
+                            self.config.keep_smaller_only
+                        )
+                        .size(14)
+                        .text_size(12)
+                        .style(theme::amoled_checkbox)
+                        .on_toggle(move |v| wrap(CompactorMsg::ToggleKeepSmaller(v))),
+                        checkbox(
+                            lang.pick("Sobrescrever existentes", "Overwrite existing"),
+                            self.config.overwrite
+                        )
+                        .size(14)
+                        .text_size(12)
+                        .style(theme::amoled_checkbox)
+                        .on_toggle(move |v| wrap(CompactorMsg::ToggleOverwrite(v))),
                         row![
-                            text("Sufixo").size(11).color(theme::TEXT_MUTED),
+                            text(lang.pick("Sufixo", "Suffix"))
+                                .size(11)
+                                .color(theme::TEXT_MUTED),
                             text_input("_xc", &self.config.output_suffix)
                                 .size(12)
                                 .padding(5)
@@ -1361,11 +1441,11 @@ impl CompactorState {
                                 .style(theme::amoled_text_input)
                                 .on_input(move |s| wrap(CompactorMsg::SuffixChanged(s))),
                             Space::with_width(Length::Fill),
-                            button(text("Escolher").size(11))
+                            button(text(lang.pick("Escolher", "Choose")).size(11))
                                 .padding([5, 10])
                                 .style(theme::ghost_button)
                                 .on_press(wrap(CompactorMsg::PickOutputDir)),
-                            button(text("Padrão").size(11))
+                            button(text(lang.pick("Padrão", "Default")).size(11))
                                 .padding([5, 8])
                                 .style(theme::ghost_button)
                                 .on_press(wrap(CompactorMsg::ClearOutputDir)),
@@ -1383,16 +1463,25 @@ impl CompactorState {
         }
 
         let action_row = if self.is_running {
-            row![button(text("Cancelar compactação").size(13))
-                .padding([9, 18])
-                .width(Length::Fill)
-                .style(theme::danger_button)
-                .on_press(wrap(CompactorMsg::Cancel)),]
+            row![button(
+                text(lang.pick("Cancelar compactação", "Cancel compression")).size(13)
+            )
+            .padding([9, 18])
+            .width(Length::Fill)
+            .style(theme::danger_button)
+            .on_press(wrap(CompactorMsg::Cancel)),]
         } else {
-            let mut btn = button(text(format!("Compactar ({})", self.queue.len())).size(13))
-                .padding([9, 18])
-                .width(Length::Fill)
-                .style(theme::primary_button);
+            let mut btn = button(
+                text(format!(
+                    "{} ({})",
+                    lang.pick("Compactar", "Compress"),
+                    self.queue.len()
+                ))
+                .size(13),
+            )
+            .padding([9, 18])
+            .width(Length::Fill)
+            .style(theme::primary_button);
             if !self.queue.is_empty() {
                 btn = btn.on_press(wrap(CompactorMsg::Start));
             }
@@ -1422,9 +1511,10 @@ impl CompactorState {
         &self,
         item: &'a CompactorItem,
         show_send_to_converter: bool,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'a, M> {
-        let cat_badge = category_short(item.category);
+        let cat_badge = category_short(item.category, lang);
         let status_color = match item.status {
             JobStatus::Done => theme::ACCENT_OK,
             JobStatus::Error => theme::ACCENT_ERR,
@@ -1447,7 +1537,7 @@ impl CompactorState {
             JobStatus::Error => item
                 .error
                 .clone()
-                .unwrap_or_else(|| "Erro ao compactar".into()),
+                .unwrap_or_else(|| lang.pick("Erro ao compactar", "Compression error").into()),
             JobStatus::Running => {
                 let spd = item
                     .speed
@@ -1494,14 +1584,16 @@ impl CompactorState {
         }
         if matches!(item.status, JobStatus::Done) {
             if let Some(ref out) = item.output_path {
-                let mut actions = row![button(text("Abrir pasta").size(11))
-                    .padding([3, 9])
-                    .style(theme::ghost_button)
-                    .on_press(wrap(CompactorMsg::OpenOutputFolder(out.clone())))]
+                let mut actions = row![button(
+                    text(lang.pick("Abrir pasta", "Open folder")).size(11)
+                )
+                .padding([3, 9])
+                .style(theme::ghost_button)
+                .on_press(wrap(CompactorMsg::OpenOutputFolder(out.clone())))]
                 .spacing(6);
                 if show_send_to_converter {
                     actions = actions.push(
-                        button(text("Enviar p/ Converter").size(11))
+                        button(text(lang.pick("Enviar p/ Converter", "Send to Converter")).size(11))
                             .padding([3, 9])
                             .style(theme::ghost_button)
                             .on_press(wrap(CompactorMsg::SendToConverter(out.clone()))),
@@ -1522,10 +1614,11 @@ impl CompactorState {
         &self,
         ffmpeg_ready: bool,
         app_hw: HwAccel,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         // Header: Active mode name + encoder badge + FFmpeg badge
-        let mode_title = mode_name(self.config.preset);
+        let mode_title = mode_name(self.config.preset, lang);
         let effective_hw = if self.config.video.hw_accel == HwAccel::Auto {
             app_hw
         } else {
@@ -1557,28 +1650,32 @@ impl CompactorState {
 
         // 1) Category grid (3x2)
         let cat_row1 = row![
-            cat_btn("Vídeo", FileCategory::Video, self.active_category, wrap),
-            cat_btn("Imagem", FileCategory::Image, self.active_category, wrap),
-            cat_btn("Áudio", FileCategory::Audio, self.active_category, wrap),
+            cat_btn(lang.pick("Vídeo", "Video"), FileCategory::Video, self.active_category, wrap),
+            cat_btn(lang.pick("Imagem", "Image"), FileCategory::Image, self.active_category, wrap),
+            cat_btn(lang.pick("Áudio", "Audio"), FileCategory::Audio, self.active_category, wrap),
         ]
         .spacing(6);
         let cat_row2 = row![
             cat_btn("PDF", FileCategory::Pdf, self.active_category, wrap),
             cat_btn("Docs", FileCategory::Document, self.active_category, wrap),
-            cat_btn("Arquivos", FileCategory::Archive, self.active_category, wrap),
+            cat_btn(lang.pick("Arquivos", "Archives"), FileCategory::Archive, self.active_category, wrap),
         ]
         .spacing(6);
 
         // 2) Global max file size limit card
         let mut limit_inner = column![
-            checkbox("Limite máximo de tamanho", self.config.size_limit_enabled)
-                .size(15)
-                .text_size(12)
-                .style(theme::amoled_checkbox)
-                .on_toggle(move |v| wrap(CompactorMsg::ToggleSizeLimit(v))),
-            text(
-                "Se o arquivo passar do limite, o XCompactor reencoda automaticamente para caber."
+            checkbox(
+                lang.pick("Limite máximo de tamanho", "Maximum file size limit"),
+                self.config.size_limit_enabled
             )
+            .size(15)
+            .text_size(12)
+            .style(theme::amoled_checkbox)
+            .on_toggle(move |v| wrap(CompactorMsg::ToggleSizeLimit(v))),
+            text(lang.pick(
+                "Se o arquivo passar do limite, o XCompactor reencoda automaticamente para caber.",
+                "If the file exceeds the limit, XCompactor automatically re-encodes to fit."
+            ))
             .size(11)
             .color(theme::TEXT_MUTED),
         ]
@@ -1630,16 +1727,16 @@ impl CompactorState {
 
         // 3) Category controls
         let cat_controls: Element<'_, M> = match self.active_category {
-            FileCategory::Video => self.view_video_controls(wrap),
-            FileCategory::Image => self.view_image_controls(wrap),
-            FileCategory::Audio => self.view_audio_controls(wrap),
-            FileCategory::Pdf => self.view_pdf_controls(wrap),
-            FileCategory::Document => self.view_doc_controls(wrap),
-            FileCategory::Archive | FileCategory::Other => self.view_archive_controls(wrap),
+            FileCategory::Video => self.view_video_controls(lang, wrap),
+            FileCategory::Image => self.view_image_controls(lang, wrap),
+            FileCategory::Audio => self.view_audio_controls(lang, wrap),
+            FileCategory::Pdf => self.view_pdf_controls(lang, wrap),
+            FileCategory::Document => self.view_doc_controls(lang, wrap),
+            FileCategory::Archive | FileCategory::Other => self.view_archive_controls(lang, wrap),
         };
 
-        // 4) Resumo atual footer
-        let summary_sec = self.view_summary();
+        // 4) Summary footer
+        let summary_sec = self.view_summary(lang);
 
         let body = theme::vscroll(
             column![
@@ -1663,26 +1760,39 @@ impl CompactorState {
 
     fn view_video_controls<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let v = &self.config.video;
         let mut col = column![
             row![
-                labelled_pick("Formato", VIDEO_CONTAINERS, v.container, move |x| {
-                    wrap(CompactorMsg::VideoContainer(x))
-                }),
-                labelled_pick("Codec", VIDEO_CODECS, v.codec, move |x| {
+                labelled_pick(
+                    lang.pick("Formato", "Container"),
+                    VIDEO_CONTAINERS,
+                    v.container,
+                    lang,
+                    move |x| wrap(CompactorMsg::VideoContainer(x)),
+                ),
+                labelled_pick("Codec", VIDEO_CODECS, v.codec, lang, move |x| {
                     wrap(CompactorMsg::VideoCodec(x))
                 }),
             ]
             .spacing(10),
             row![
-                labelled_pick("Controle de taxa", VIDEO_RATE_MODES, v.rate_mode, move |x| {
-                    wrap(CompactorMsg::VideoRateMode(x))
-                }),
-                labelled_pick("Resolução", VIDEO_RESOLUTIONS, v.resolution, move |x| {
-                    wrap(CompactorMsg::VideoResolution(x))
-                }),
+                labelled_pick(
+                    lang.pick("Controle de taxa", "Rate control"),
+                    VIDEO_RATE_MODES,
+                    v.rate_mode,
+                    lang,
+                    move |x| wrap(CompactorMsg::VideoRateMode(x)),
+                ),
+                labelled_pick(
+                    lang.pick("Resolução", "Resolution"),
+                    VIDEO_RESOLUTIONS,
+                    v.resolution,
+                    lang,
+                    move |x| wrap(CompactorMsg::VideoResolution(x)),
+                ),
             ]
             .spacing(10),
         ]
@@ -1698,9 +1808,12 @@ impl CompactorState {
                             .size(12)
                             .color(theme::TEXT_PRIMARY),
                         Space::with_width(Length::Fill),
-                        text("0 sem perda / 51 menor arquivo")
-                            .size(11)
-                            .color(theme::TEXT_MUTED),
+                        text(lang.pick(
+                            "0 sem perda / 51 menor arquivo",
+                            "0 lossless / 51 smallest file"
+                        ))
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
                     ]
                     .align_y(Alignment::Center),
                     slider(0..=51, v.crf, move |x| wrap(CompactorMsg::VideoCrf(x)))
@@ -1729,7 +1842,9 @@ impl CompactorState {
             col = col.push(
                 row![
                     column![
-                        text("Largura max. (px)").size(11).color(theme::TEXT_MUTED),
+                        text(lang.pick("Largura máx. (px)", "Max width (px)"))
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
                         text_input("1280", &self.video_custom_w_text)
                             .size(12)
                             .padding([6, 10])
@@ -1740,7 +1855,9 @@ impl CompactorState {
                     .spacing(4)
                     .width(Length::Fill),
                     column![
-                        text("Altura max. (px)").size(11).color(theme::TEXT_MUTED),
+                        text(lang.pick("Altura máx. (px)", "Max height (px)"))
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
                         text_input("720", &self.video_custom_h_text)
                             .size(12)
                             .padding([6, 10])
@@ -1756,7 +1873,7 @@ impl CompactorState {
         }
 
         col = col.push(accordion_header(
-            "Controles avançados",
+            lang.pick("Controles avançados", "Advanced controls"),
             self.video_advanced_open,
             wrap(CompactorMsg::ToggleVideoAdvanced),
         ));
@@ -1765,49 +1882,67 @@ impl CompactorState {
             col = col.push(
                 column![
                     row![
-                        labelled_pick("Aceleração GPU", HW_ACCELS, v.hw_accel, move |x| {
-                            wrap(CompactorMsg::VideoHwAccel(x))
-                        }),
-                        labelled_pick("Velocidade", VIDEO_SPEEDS, v.speed_preset, move |x| {
-                            wrap(CompactorMsg::VideoSpeed(x))
-                        }),
+                        labelled_pick(
+                            lang.pick("Aceleração GPU", "GPU acceleration"),
+                            HW_ACCELS,
+                            v.hw_accel,
+                            lang,
+                            move |x| wrap(CompactorMsg::VideoHwAccel(x)),
+                        ),
+                        labelled_pick(
+                            lang.pick("Velocidade", "Speed"),
+                            VIDEO_SPEEDS,
+                            v.speed_preset,
+                            lang,
+                            move |x| wrap(CompactorMsg::VideoSpeed(x)),
+                        ),
                     ]
                     .spacing(10),
                     row![
-                        labelled_pick("FPS", VIDEO_FPS, v.fps, move |x| {
+                        labelled_pick("FPS", VIDEO_FPS, v.fps, lang, move |x| {
                             wrap(CompactorMsg::VideoFps(x))
                         }),
-                        labelled_pick("Pixel format", VIDEO_PIX_FMTS, v.pixel_format, move |x| {
-                            wrap(CompactorMsg::VideoPixFmt(x))
-                        }),
+                        labelled_pick(
+                            "Pixel format",
+                            VIDEO_PIX_FMTS,
+                            v.pixel_format,
+                            lang,
+                            move |x| wrap(CompactorMsg::VideoPixFmt(x)),
+                        ),
                     ]
                     .spacing(10),
                     row![
                         labelled_pick(
-                            "Codec de áudio",
+                            lang.pick("Codec de áudio", "Audio codec"),
                             VIDEO_AUDIO_CODECS,
                             v.audio_codec,
+                            lang,
                             move |x| wrap(CompactorMsg::VideoAudioCodec(x)),
                         ),
                         labelled_pick(
-                            "Áudio kbps",
+                            lang.pick("Áudio kbps", "Audio kbps"),
                             VIDEO_AUDIO_BITRATES,
                             v.audio_bitrate_kbps,
+                            lang,
                             move |x| wrap(CompactorMsg::VideoAudioBitrate(x)),
                         ),
                     ]
                     .spacing(10),
                     toggle_line(
-                        "Encoding em 2 passagens (2-pass)",
+                        lang.pick("Encoding em 2 passagens (2-pass)", "2-pass encoding"),
                         v.two_pass,
                         move |x| wrap(CompactorMsg::VideoTwoPass(x)),
                     ),
-                    toggle_line("Faststart (streaming web MP4)", v.faststart, move |x| {
-                        wrap(CompactorMsg::VideoFaststart(x))
-                    }),
-                    toggle_line("Remover metadados", v.strip_metadata, move |x| {
-                        wrap(CompactorMsg::VideoStripMetadata(x))
-                    }),
+                    toggle_line(
+                        lang.pick("Faststart (streaming web MP4)", "Faststart (web MP4)"),
+                        v.faststart,
+                        move |x| wrap(CompactorMsg::VideoFaststart(x)),
+                    ),
+                    toggle_line(
+                        lang.pick("Remover metadados", "Strip metadata"),
+                        v.strip_metadata,
+                        move |x| wrap(CompactorMsg::VideoStripMetadata(x)),
+                    ),
                 ]
                 .spacing(10),
             );
@@ -1818,14 +1953,19 @@ impl CompactorState {
 
     fn view_image_controls<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let im = &self.config.image;
         let mut col = column![
             row![
-                labelled_pick("Formato de saída", IMAGE_FORMATS, im.format, move |x| {
-                    wrap(CompactorMsg::ImageFormat(x))
-                }),
+                labelled_pick(
+                    lang.pick("Formato de saída", "Output format"),
+                    IMAGE_FORMATS,
+                    im.format,
+                    lang,
+                    move |x| wrap(CompactorMsg::ImageFormat(x)),
+                ),
                 column![
                     text("Lossless").size(10).color(theme::TEXT_MUTED),
                     container(
@@ -1845,7 +1985,9 @@ impl CompactorState {
             col = col.push(
                 column![
                     row![
-                        text("Qualidade").size(11).color(theme::TEXT_MUTED),
+                        text(lang.pick("Qualidade", "Quality"))
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
                         Space::with_width(Length::Fill),
                         text(format!("{}%", im.quality))
                             .size(12)
@@ -1861,7 +2003,7 @@ impl CompactorState {
         }
 
         col = col.push(accordion_header(
-            "Controles avançados",
+            lang.pick("Controles avançados", "Advanced controls"),
             self.image_advanced_open,
             wrap(CompactorMsg::ToggleImageAdvanced),
         ));
@@ -1869,17 +2011,25 @@ impl CompactorState {
         if self.image_advanced_open {
             let mut adv = column![
                 row![
-                    labelled_pick("Oxipng (0-6)", OXIPNG_LEVELS, im.oxipng_level, move |x| {
+                    labelled_pick("Oxipng (0-6)", OXIPNG_LEVELS, im.oxipng_level, lang, move |x| {
                         wrap(CompactorMsg::ImageOxiLevel(x))
                     }),
-                    labelled_pick("AVIF speed (1-10)", AVIF_SPEEDS, im.avif_speed, move |x| {
-                        wrap(CompactorMsg::ImageAvifSpeed(x))
-                    }),
+                    labelled_pick(
+                        "AVIF speed (1-10)",
+                        AVIF_SPEEDS,
+                        im.avif_speed,
+                        lang,
+                        move |x| wrap(CompactorMsg::ImageAvifSpeed(x)),
+                    ),
                 ]
                 .spacing(10),
-                labelled_pick("Redimensionar", IMAGE_RESIZE_MODES, im.resize_mode, move |x| {
-                    wrap(CompactorMsg::ImageResizeMode(x))
-                }),
+                labelled_pick(
+                    lang.pick("Redimensionar", "Resize"),
+                    IMAGE_RESIZE_MODES,
+                    im.resize_mode,
+                    lang,
+                    move |x| wrap(CompactorMsg::ImageResizeMode(x)),
+                ),
             ]
             .spacing(10);
 
@@ -1888,7 +2038,9 @@ impl CompactorState {
                     adv = adv.push(
                         column![
                             row![
-                                text("Escala").size(11).color(theme::TEXT_MUTED),
+                                text(lang.pick("Escala", "Scale"))
+                                    .size(11)
+                                    .color(theme::TEXT_MUTED),
                                 Space::with_width(Length::Fill),
                                 text(format!("{}%", im.scale_percent))
                                     .size(12)
@@ -1906,7 +2058,9 @@ impl CompactorState {
                     adv = adv.push(
                         row![
                             column![
-                                text("Largura max. (px)").size(11).color(theme::TEXT_MUTED),
+                                text(lang.pick("Largura máx. (px)", "Max width (px)"))
+                                    .size(11)
+                                    .color(theme::TEXT_MUTED),
                                 text_input("1920", &self.img_max_w_text)
                                     .size(12)
                                     .padding([6, 10])
@@ -1917,7 +2071,9 @@ impl CompactorState {
                             .spacing(4)
                             .width(Length::Fill),
                             column![
-                                text("Altura max. (px)").size(11).color(theme::TEXT_MUTED),
+                                text(lang.pick("Altura máx. (px)", "Max height (px)"))
+                                    .size(11)
+                                    .color(theme::TEXT_MUTED),
                                 text_input("1080", &self.img_max_h_text)
                                     .size(12)
                                     .padding([6, 10])
@@ -1936,20 +2092,22 @@ impl CompactorState {
 
             adv = adv
                 .push(toggle_line(
-                    "Zopfli (PNG extra, mais lento)",
+                    lang.pick("Zopfli (PNG extra, mais lento)", "Zopfli (extra PNG, slower)"),
                     im.zopfli,
                     move |x| wrap(CompactorMsg::ImageZopfli(x)),
                 ))
                 .push(toggle_line(
-                    "JPEG progressivo",
+                    lang.pick("JPEG progressivo", "Progressive JPEG"),
                     im.progressive_jpeg,
                     move |x| wrap(CompactorMsg::ImageProgressive(x)),
                 ))
-                .push(toggle_line("Escala de cinza", im.grayscale, move |x| {
-                    wrap(CompactorMsg::ImageGrayscale(x))
-                }))
                 .push(toggle_line(
-                    "Remover EXIF/metadados",
+                    lang.pick("Escala de cinza", "Grayscale"),
+                    im.grayscale,
+                    move |x| wrap(CompactorMsg::ImageGrayscale(x)),
+                ))
+                .push(toggle_line(
+                    lang.pick("Remover EXIF/metadados", "Strip EXIF/metadata"),
                     im.strip_metadata,
                     move |x| wrap(CompactorMsg::ImageStripMetadata(x)),
                 ));
@@ -1962,31 +2120,42 @@ impl CompactorState {
 
     fn view_audio_controls<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let a = &self.config.audio;
         column![
             row![
-                labelled_pick("Formato", AUDIO_FORMATS, a.format, move |x| {
-                    wrap(CompactorMsg::AudioFormat(x))
-                }),
-                labelled_pick("Bitrate", AUDIO_BITRATES, a.bitrate_kbps, move |x| {
+                labelled_pick(
+                    lang.pick("Formato", "Format"),
+                    AUDIO_FORMATS,
+                    a.format,
+                    lang,
+                    move |x| wrap(CompactorMsg::AudioFormat(x)),
+                ),
+                labelled_pick("Bitrate", AUDIO_BITRATES, a.bitrate_kbps, lang, move |x| {
                     wrap(CompactorMsg::AudioBitrate(x))
                 }),
             ]
             .spacing(10),
             row![
-                labelled_pick("Canais", AUDIO_CHANNELS, a.channels, move |x| {
-                    wrap(CompactorMsg::AudioChannels(x))
-                }),
-                labelled_pick("Sample rate", AUDIO_SAMPLE_RATES, a.sample_rate, move |x| {
+                labelled_pick(
+                    lang.pick("Canais", "Channels"),
+                    AUDIO_CHANNELS,
+                    a.channels,
+                    lang,
+                    move |x| wrap(CompactorMsg::AudioChannels(x)),
+                ),
+                labelled_pick("Sample rate", AUDIO_SAMPLE_RATES, a.sample_rate, lang, move |x| {
                     wrap(CompactorMsg::AudioSampleRate(x))
                 }),
             ]
             .spacing(10),
-            toggle_line("Remover metadados", a.strip_metadata, move |x| {
-                wrap(CompactorMsg::AudioStripMetadata(x))
-            }),
+            toggle_line(
+                lang.pick("Remover metadados", "Strip metadata"),
+                a.strip_metadata,
+                move |x| wrap(CompactorMsg::AudioStripMetadata(x)),
+            ),
         ]
         .spacing(10)
         .into()
@@ -1994,12 +2163,17 @@ impl CompactorState {
 
     fn view_pdf_controls<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let p = &self.config.pdf;
-        let mut col = column![labelled_pick("Modo PDF", PDF_MODES, p.mode, move |x| {
-            wrap(CompactorMsg::PdfMode(x))
-        })]
+        let mut col = column![labelled_pick(
+            lang.pick("Modo PDF", "PDF mode"),
+            PDF_MODES,
+            p.mode,
+            lang,
+            move |x| wrap(CompactorMsg::PdfMode(x)),
+        )]
         .spacing(10);
 
         if p.mode != PdfMode::Lossless {
@@ -2007,7 +2181,9 @@ impl CompactorState {
                 .push(
                     column![
                         row![
-                            text("Qualidade das imagens").size(11).color(theme::TEXT_MUTED),
+                            text(lang.pick("Qualidade das imagens", "Image quality"))
+                                .size(11)
+                                .color(theme::TEXT_MUTED),
                             Space::with_width(Length::Fill),
                             text(format!("{}%", p.image_quality))
                                 .size(12)
@@ -2022,7 +2198,7 @@ impl CompactorState {
                 )
                 .push(
                     column![
-                        text("Dimensão max. imagem (px)")
+                        text(lang.pick("Dimensão máx. imagem (px)", "Max image dimension (px)"))
                             .size(11)
                             .color(theme::TEXT_MUTED),
                         text_input("1600", &self.pdf_max_dim_text)
@@ -2038,12 +2214,12 @@ impl CompactorState {
 
         col = col
             .push(toggle_line(
-                "Converter imagens para P&B",
+                lang.pick("Converter imagens para P&B", "Convert images to B&W"),
                 p.grayscale,
                 move |x| wrap(CompactorMsg::PdfGrayscale(x)),
             ))
             .push(toggle_line(
-                "Remover metadados do PDF",
+                lang.pick("Remover metadados do PDF", "Strip PDF metadata"),
                 p.strip_metadata,
                 move |x| wrap(CompactorMsg::PdfStripMetadata(x)),
             ));
@@ -2053,21 +2229,29 @@ impl CompactorState {
 
     fn view_doc_controls<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let d = &self.config.document;
         column![
             toggle_line(
-                "Recomprimir imagens internas (DOCX/PPTX/XLSX/EPUB)",
+                lang.pick(
+                    "Recomprimir imagens internas (DOCX/PPTX/XLSX/EPUB)",
+                    "Recompress embedded images (DOCX/PPTX/XLSX/EPUB)"
+                ),
                 d.recompress_office_media,
                 move |x| wrap(CompactorMsg::DocRecompressMedia(x)),
             ),
-            toggle_line("Minificar SVG e JSON", d.minify_svg_json, move |x| {
-                wrap(CompactorMsg::DocMinify(x))
-            }),
+            toggle_line(
+                lang.pick("Minificar SVG e JSON", "Minify SVG and JSON"),
+                d.minify_svg_json,
+                move |x| wrap(CompactorMsg::DocMinify(x)),
+            ),
             column![
                 row![
-                    text("Qualidade das imagens").size(11).color(theme::TEXT_MUTED),
+                    text(lang.pick("Qualidade das imagens", "Image quality"))
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
                     Space::with_width(Length::Fill),
                     text(format!("{}%", d.image_quality))
                         .size(12)
@@ -2086,6 +2270,7 @@ impl CompactorState {
 
     fn view_archive_controls<M: 'static + Clone>(
         &self,
+        lang: ResolvedLanguage,
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let ar = &self.config.archive;
@@ -2093,11 +2278,15 @@ impl CompactorState {
         let level = ar.level.clamp(1, max_level);
 
         let mut col = column![row![
-            labelled_pick("Algoritmo", ARCHIVE_FORMATS, ar.format, move |x| {
-                wrap(CompactorMsg::ArchiveFormat(x))
-            }),
+            labelled_pick(
+                lang.pick("Algoritmo", "Algorithm"),
+                ARCHIVE_FORMATS,
+                ar.format,
+                lang,
+                move |x| wrap(CompactorMsg::ArchiveFormat(x)),
+            ),
             column![
-                text(format!("Nível {level}"))
+                text(format!("{} {level}", lang.pick("Nível", "Level")))
                     .size(10)
                     .color(theme::TEXT_MUTED),
                 slider(1..=max_level, level, move |x| {
@@ -2113,36 +2302,40 @@ impl CompactorState {
 
         if ar.format == ArchiveFormat::Zip {
             col = col.push(labelled_pick(
-                "Método ZIP",
+                lang.pick("Método ZIP", "ZIP method"),
                 ZIP_METHODS,
                 ar.zip_method,
+                lang,
                 move |x| wrap(CompactorMsg::ArchiveZipMethod(x)),
             ));
         }
 
         col = col
             .push(toggle_line(
-                "Empacotar tudo (.zst/.7z/.zip)",
+                lang.pick("Empacotar tudo (.zst/.7z/.zip)", "Pack everything (.zst/.7z/.zip)"),
                 self.config.force_archive_all,
                 move |x| wrap(CompactorMsg::ToggleForceArchive(x)),
             ))
             .push(toggle_line(
-                "Extrair arquivos (descompactar)",
+                lang.pick("Extrair arquivos (descompactar)", "Extract archives (decompress)"),
                 ar.extract_mode,
                 move |x| wrap(CompactorMsg::ArchiveExtractMode(x)),
             ));
 
         if self.config.force_archive_all {
             col = col.push(labelled_pick(
-                "Saída",
+                lang.pick("Saída", "Output"),
                 ARCHIVE_BUNDLE_MODES,
                 ar.bundle_mode,
+                lang,
                 move |x| wrap(CompactorMsg::ArchiveBundleMode(x)),
             ));
             if ar.bundle_mode == ArchiveBundleMode::SingleArchive {
                 col = col.push(
                     column![
-                        text("Nome do pacote").size(11).color(theme::TEXT_MUTED),
+                        text(lang.pick("Nome do pacote", "Bundle name"))
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
                         text_input("xcompactor-bundle", &ar.bundle_name)
                             .size(12)
                             .padding([6, 10])
@@ -2158,14 +2351,17 @@ impl CompactorState {
         col.into()
     }
 
-    fn view_summary<'a, M: 'static>(&self) -> Element<'a, M> {
+    fn view_summary<'a, M: 'static>(&self, lang: ResolvedLanguage) -> Element<'a, M> {
         let cfg = &self.config;
-        let mut col = column![text("Resumo atual").size(12).color(theme::TEXT_MUTED)].spacing(4);
+        let mut col = column![text(lang.pick("Resumo atual", "Current summary"))
+            .size(12)
+            .color(theme::TEXT_MUTED)]
+        .spacing(4);
 
         match self.active_category {
             FileCategory::Video => {
                 let container_str = match cfg.video.container {
-                    VideoContainer::Same => "SAME",
+                    VideoContainer::Same => lang.pick("MESMO", "SAME"),
                     VideoContainer::Mp4 => "MP4",
                     VideoContainer::Mkv => "MKV",
                     VideoContainer::Webm => "WEBM",
@@ -2182,32 +2378,38 @@ impl CompactorState {
                     VideoCodec::Copy => "copy",
                     VideoCodec::Gif => "gif",
                 };
-                col = col.push(summary_row("Saída", format!("{container_str} / {codec_str}"), None));
+                col = col.push(summary_row(
+                    lang.pick("Saída", "Output"),
+                    format!("{container_str} / {codec_str}"),
+                    None,
+                ));
                 let rate = match cfg.video.rate_mode {
                     VideoRateMode::Crf => format!("CRF {}", cfg.video.crf),
-                    VideoRateMode::TargetSizeMb => format!("{} MB", format_mb(cfg.video.target_size_mb)),
+                    VideoRateMode::TargetSizeMb => {
+                        format!("{} MB", format_mb(cfg.video.target_size_mb))
+                    }
                     VideoRateMode::BitrateKbps => format!("{} kbps", cfg.video.bitrate_kbps),
                     VideoRateMode::Lossless => "lossless".into(),
                 };
-                col = col.push(summary_row("Taxa", rate, None));
+                col = col.push(summary_row(lang.pick("Taxa", "Rate"), rate, None));
                 let audio = match cfg.video.audio_codec {
-                    VideoAudioCodec::None => "mudo".into(),
+                    VideoAudioCodec::None => lang.pick("mudo", "mute").into(),
                     VideoAudioCodec::Copy => "copy".into(),
                     VideoAudioCodec::Aac => format!("aac {}k", cfg.video.audio_bitrate_kbps),
                     VideoAudioCodec::Opus => format!("opus {}k", cfg.video.audio_bitrate_kbps),
                     VideoAudioCodec::Mp3 => format!("mp3 {}k", cfg.video.audio_bitrate_kbps),
                     VideoAudioCodec::Flac => format!("flac {}k", cfg.video.audio_bitrate_kbps),
                 };
-                col = col.push(summary_row("Áudio", audio, None));
+                col = col.push(summary_row(lang.pick("Áudio", "Audio"), audio, None));
             }
             FileCategory::Image => {
                 col = col.push(summary_row(
-                    "Saída",
+                    lang.pick("Saída", "Output"),
                     format!("{:?}", cfg.image.format).to_uppercase(),
                     None,
                 ));
                 col = col.push(summary_row(
-                    "Qualidade",
+                    lang.pick("Qualidade", "Quality"),
                     if cfg.image.lossless {
                         "lossless".into()
                     } else {
@@ -2218,21 +2420,21 @@ impl CompactorState {
             }
             FileCategory::Audio => {
                 col = col.push(summary_row(
-                    "Saída",
+                    lang.pick("Saída", "Output"),
                     format!("{:?} {}k", cfg.audio.format, cfg.audio.bitrate_kbps).to_lowercase(),
                     None,
                 ));
             }
             FileCategory::Pdf => {
                 col = col.push(summary_row(
-                    "Modo",
+                    lang.pick("Modo", "Mode"),
                     format!("{:?} ({}%)", cfg.pdf.mode, cfg.pdf.image_quality).to_lowercase(),
                     None,
                 ));
             }
             FileCategory::Document => {
                 col = col.push(summary_row(
-                    "Imagens",
+                    lang.pick("Imagens", "Images"),
                     if cfg.document.recompress_office_media {
                         format!("{}%", cfg.document.image_quality)
                     } else {
@@ -2243,7 +2445,7 @@ impl CompactorState {
             }
             FileCategory::Archive | FileCategory::Other => {
                 col = col.push(summary_row(
-                    "Formato",
+                    lang.pick("Formato", "Format"),
                     format!("{:?} (L{})", cfg.archive.format, cfg.archive.level).to_lowercase(),
                     None,
                 ));
@@ -2252,11 +2454,11 @@ impl CompactorState {
 
         col = col
             .push(summary_row(
-                "Limite",
+                lang.pick("Limite", "Limit"),
                 if cfg.size_limit_enabled {
                     format!("<= {} MB", format_mb(cfg.max_size_mb))
                 } else {
-                    "Sem limite".into()
+                    lang.pick("Sem limite", "No limit").into()
                 },
                 if cfg.size_limit_enabled {
                     Some(theme::TEXT_PRIMARY)
@@ -2265,20 +2467,20 @@ impl CompactorState {
                 },
             ))
             .push(summary_row(
-                "Sufixo de saída",
+                lang.pick("Sufixo de saída", "Output suffix"),
                 if cfg.overwrite {
-                    "sobrescrever".into()
+                    lang.pick("sobrescrever", "overwrite").into()
                 } else {
                     cfg.output_suffix.clone()
                 },
                 None,
             ))
             .push(summary_row(
-                "Proteção",
+                lang.pick("Proteção", "Safety"),
                 if cfg.keep_smaller_only {
-                    "mantém menor".into()
+                    lang.pick("mantém menor", "keep smaller").into()
                 } else {
-                    "sempre salvar".into()
+                    lang.pick("sempre salvar", "always save").into()
                 },
                 None,
             ));
@@ -2306,7 +2508,7 @@ fn cat_btn<'a, M: 'static + Clone>(
 }
 
 fn accordion_header<'a, M: 'static + Clone>(
-    label: &'static str,
+    label: &'a str,
     open: bool,
     on_press: M,
 ) -> Element<'a, M> {
@@ -2327,7 +2529,7 @@ fn accordion_header<'a, M: 'static + Clone>(
 }
 
 fn toggle_line<'a, M: 'static>(
-    label: &'static str,
+    label: &'a str,
     value: bool,
     on_toggle: impl Fn(bool) -> M + 'a,
 ) -> Element<'a, M> {
@@ -2340,7 +2542,7 @@ fn toggle_line<'a, M: 'static>(
 }
 
 fn summary_row<'a, M: 'static>(
-    label: &'static str,
+    label: &'a str,
     value: String,
     value_color: Option<Color>,
 ) -> Element<'a, M> {
@@ -2356,15 +2558,17 @@ fn summary_row<'a, M: 'static>(
 }
 
 fn labelled_pick<'a, T, M>(
-    title: &'static str,
-    options: &'static [Opt<T>],
+    title: &'a str,
+    items: &[(T, &'static str, &'static str)],
     selected: T,
+    lang: ResolvedLanguage,
     on_select: impl Fn(T) -> M + 'a,
 ) -> Element<'a, M>
 where
     T: Copy + PartialEq + Eq + 'static,
     M: Clone + 'a,
 {
+    let options = localize_opts(items, lang);
     let sel = options.iter().find(|o| o.val == selected).copied();
     column![
         text(title).size(11).color(theme::TEXT_MUTED),
@@ -2387,28 +2591,32 @@ fn archive_max_level(fmt: ArchiveFormat) -> u8 {
     }
 }
 
-fn mode_name(preset: CompressionPreset) -> &'static str {
+fn mode_name(preset: CompressionPreset, lang: ResolvedLanguage) -> &'static str {
     match preset {
-        CompressionPreset::Lossless => "Sem perda",
-        CompressionPreset::VisuallyLossless => "Visual intacto",
-        CompressionPreset::Balanced => "Equilibrado",
-        CompressionPreset::HighCompression => "Alta",
-        CompressionPreset::Extreme => "Agressivo",
-        CompressionPreset::TargetSize => "Tamanho alvo",
-        CompressionPreset::Custom => "Manual",
+        CompressionPreset::Lossless => lang.pick("Sem perda", "Lossless"),
+        CompressionPreset::VisuallyLossless => lang.pick("Visual intacto", "Visually lossless"),
+        CompressionPreset::Balanced => lang.pick("Equilibrado", "Balanced"),
+        CompressionPreset::HighCompression => lang.pick("Alta", "High"),
+        CompressionPreset::Extreme => lang.pick("Agressivo", "Aggressive"),
+        CompressionPreset::TargetSize => lang.pick("Tamanho alvo", "Target size"),
+        CompressionPreset::Custom => lang.pick("Manual", "Custom"),
     }
 }
 
-fn category_short(cat: FileCategory) -> &'static str {
+fn category_short(cat: FileCategory, lang: ResolvedLanguage) -> &'static str {
     match cat {
-        FileCategory::Video => "VIDEO",
+        FileCategory::Video => lang.pick("VÍDEO", "VIDEO"),
         FileCategory::Image => "IMG",
-        FileCategory::Audio => "AUDIO",
+        FileCategory::Audio => lang.pick("ÁUDIO", "AUDIO"),
         FileCategory::Pdf => "PDF",
         FileCategory::Document => "DOC",
-        FileCategory::Archive => "ARQ",
-        FileCategory::Other => "OUTRO",
+        FileCategory::Archive => lang.pick("ARQ", "ARC"),
+        FileCategory::Other => lang.pick("OUTRO", "OTHER"),
     }
+}
+
+fn sum_bytes(summary: &BatchSummary) -> u64 {
+    summary.total_saved_bytes.max(0) as u64
 }
 
 fn format_mb(mb: f64) -> String {

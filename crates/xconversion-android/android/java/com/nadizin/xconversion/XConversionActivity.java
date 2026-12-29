@@ -94,6 +94,15 @@ public class XConversionActivity extends NativeActivity {
         return getApplicationInfo().nativeLibraryDir;
     }
 
+    public String getSystemLanguage() {
+        java.util.Locale loc = java.util.Locale.getDefault();
+        if (loc == null) {
+            return "";
+        }
+        String lang = loc.getLanguage();
+        return lang != null ? lang : "";
+    }
+
     public int[] getInsetsDp() {
         float density = getResources().getDisplayMetrics().density;
         if (density <= 0f) {
@@ -155,10 +164,11 @@ public class XConversionActivity extends NativeActivity {
                     startActivityForResult(intent, REQUEST_PICK_FILES);
                 } catch (Exception e) {
                     pickerActive = false;
-                    Toast.makeText(
-                            XConversionActivity.this,
-                            "Nao foi possivel abrir o seletor de arquivos: " + e.getMessage(),
-                            Toast.LENGTH_LONG).show();
+                    boolean isPt = getSystemLanguage().toLowerCase().startsWith("pt");
+                    String msg = isPt
+                            ? "Não foi possível abrir o seletor de arquivos: " + e.getMessage()
+                            : "Could not open file picker: " + e.getMessage();
+                    Toast.makeText(XConversionActivity.this, msg, Toast.LENGTH_LONG).show();
                 }
             }
         });
@@ -403,10 +413,11 @@ public class XConversionActivity extends NativeActivity {
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(intent);
                 } catch (Exception e) {
-                    Toast.makeText(
-                            XConversionActivity.this,
-                            "Arquivos salvos em Downloads/XConversion",
-                            Toast.LENGTH_LONG).show();
+                    boolean isPt = getSystemLanguage().toLowerCase().startsWith("pt");
+                    String msg = isPt
+                            ? "Arquivos salvos em Downloads/XConversion"
+                            : "Files saved in Downloads/XConversion";
+                    Toast.makeText(XConversionActivity.this, msg, Toast.LENGTH_LONG).show();
                 }
             }
         });

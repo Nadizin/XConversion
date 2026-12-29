@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage, Rgba, RgbaImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage, RgbaImage};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -125,7 +125,7 @@ pub(crate) fn transform_and_save_image(
 
     match preset.output_format {
         OutputFormat::Png => {
-            ensure_8bit_for_standard_save(&img)
+            ensure_8bit_for_standard_save(img)
                 .save_with_format(output, ImageFormat::Png)
                 .with_context(|| format!("Falha ao salvar PNG em {}", output.display()))?;
         }
@@ -140,7 +140,7 @@ pub(crate) fn transform_and_save_image(
         }
         OutputFormat::Webp => {
             // image 0.25 encodes lossless WebP natively
-            ensure_8bit_for_standard_save(&img)
+            ensure_8bit_for_standard_save(img)
                 .save_with_format(output, ImageFormat::WebP)
                 .with_context(|| format!("Falha ao salvar WebP em {}", output.display()))?;
         }
@@ -150,12 +150,12 @@ pub(crate) fn transform_and_save_image(
                 .with_context(|| format!("Falha ao salvar BMP em {}", output.display()))?;
         }
         OutputFormat::Tiff => {
-            ensure_8bit_for_standard_save(&img)
+            ensure_8bit_for_standard_save(img)
                 .save_with_format(output, ImageFormat::Tiff)
                 .with_context(|| format!("Falha ao salvar TIFF em {}", output.display()))?;
         }
         OutputFormat::Ico => {
-            let img8 = ensure_8bit_for_standard_save(&img);
+            let img8 = ensure_8bit_for_standard_save(img);
             let (cw, ch) = img8.dimensions();
             let ico_img = if cw > 256 || ch > 256 {
                 img8.resize(256, 256, FilterType::Lanczos3)
@@ -177,12 +177,12 @@ pub(crate) fn transform_and_save_image(
     Ok(())
 }
 
-fn ensure_8bit_for_standard_save(img: &DynamicImage) -> DynamicImage {
+fn ensure_8bit_for_standard_save(img: DynamicImage) -> DynamicImage {
     match img {
         DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => {
             DynamicImage::ImageRgba8(img.to_rgba8())
         }
-        _ => img.clone(),
+        other => other,
     }
 }
 
@@ -374,18 +374,47 @@ fn decode_svg(input: &Path) -> Result<DynamicImage> {
 
 /// Composites transparent pixels onto solid white (#FFFFFF) for formats without alpha (JPG/BMP).
 pub(crate) fn flatten_alpha_white(img: &DynamicImage) -> image::RgbImage {
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut rgb = image::RgbImage::new(w, h);
-    for (x, y, Rgba([r, g, b, a])) in rgba.enumerate_pixels() {
-        let alpha = *a as f32 / 255.0;
-        let inv = 1.0 - alpha;
-        let out_r = ((*r as f32) * alpha + 255.0 * inv).round() as u8;
-        let out_g = ((*g as f32) * alpha + 255.0 * inv).round() as u8;
-        let out_b = ((*b as f32) * alpha + 255.0 * inv).round() as u8;
-        rgb.put_pixel(x, y, image::Rgb([out_r, out_g, out_b]));
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
     }
-    rgb
+
+    let owned_rgba;
+    let rgba = if let Some(borrowed) = img.as_rgba8() {
+        borrowed
+    } else {
+        owned_rgba = img.to_rgba8();
+        &owned_rgba
+    };
+
+    let (w, h) = rgba.dimensions();
+    let src = rgba.as_raw();
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 3];
+
+    for (px, dst) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<3>().0.iter_mut())
+    {
+        let a = px[3];
+        if a == 255 {
+            dst[0] = px[0];
+            dst[1] = px[1];
+            dst[2] = px[2];
+        } else if a == 0 {
+            dst[0] = 255;
+            dst[1] = 255;
+            dst[2] = 255;
+        } else {
+            let a16 = a as u16;
+            let inv = 255 - a16;
+            dst[0] = ((px[0] as u16 * a16 + 255 * inv + 127) / 255) as u8;
+            dst[1] = ((px[1] as u16 * a16 + 255 * inv + 127) / 255) as u8;
+            dst[2] = ((px[2] as u16 * a16 + 255 * inv + 127) / 255) as u8;
+        }
+    }
+
+    image::RgbImage::from_raw(w, h, out).expect("Output buffer size matches width * height * 3")
 }
 
 #[cfg(test)]
@@ -625,5 +654,24 @@ mod tests {
         assert!(single_outputs[0].exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flatten_alpha_white_handles_opaque_transparent_mid_and_no_alpha() {
+        let mut rgba = RgbaImage::new(3, 1);
+        rgba.put_pixel(0, 0, image::Rgba([20, 40, 60, 255]));
+        rgba.put_pixel(1, 0, image::Rgba([20, 40, 60, 0]));
+        rgba.put_pixel(2, 0, image::Rgba([0, 0, 0, 128]));
+        let flat = flatten_alpha_white(&DynamicImage::ImageRgba8(rgba));
+        assert_eq!(flat.get_pixel(0, 0).0, [20, 40, 60]);
+        assert_eq!(flat.get_pixel(1, 0).0, [255, 255, 255]);
+        assert_eq!(flat.get_pixel(2, 0).0, [127, 127, 127]);
+
+        let mut rgb = RgbImage::new(2, 1);
+        rgb.put_pixel(0, 0, image::Rgb([11, 22, 33]));
+        rgb.put_pixel(1, 0, image::Rgb([200, 150, 100]));
+        let flat_rgb = flatten_alpha_white(&DynamicImage::ImageRgb8(rgb));
+        assert_eq!(flat_rgb.get_pixel(0, 0).0, [11, 22, 33]);
+        assert_eq!(flat_rgb.get_pixel(1, 0).0, [200, 150, 100]);
     }
 }

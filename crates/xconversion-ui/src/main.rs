@@ -11,7 +11,7 @@ use iced::widget::{
     text, text_input, toggler, Space,
 };
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -128,6 +128,26 @@ enum WorkerSignal {
 }
 
 #[derive(Debug, Clone)]
+struct PendingFile {
+    path: PathBuf,
+    name: String,
+    ext_badge: String,
+    size_bytes: u64,
+    size_label: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedBatchCompat {
+    compatible_ids: Vec<String>,
+    primary: Vec<(String, String, String)>,
+    transforms: Vec<(String, String)>,
+    input_extensions: Vec<String>,
+    unsupported_extensions: Vec<String>,
+    mixed_incompatible: bool,
+    suggested_extra_packs: Vec<ExtraPackId>,
+}
+
+#[derive(Debug, Clone)]
 enum Message {
     Worker(WorkerSignal),
     CompactorSignal(compactor_tab::CompactorSignal),
@@ -145,7 +165,7 @@ enum Message {
     ChangeQuickScale(u16),
     PickFiles,
     PickFolderConvert,
-    FilesPicked(Vec<PathBuf>),
+    FilesLoaded(Vec<PendingFile>),
     RemovePendingFile(usize),
     EditSelectedQuickPreset,
     ClearPendingFiles,
@@ -220,7 +240,9 @@ struct XConversionApp {
     keep_open: bool,
     banner: Option<String>,
     // Quick converter state
-    pending_files: Vec<PathBuf>,
+    pending_files: Vec<PendingFile>,
+    pending_total_bytes: u64,
+    pending_compat: CachedBatchCompat,
     quick_preset_id: String,
     quick_transforms_open: bool,
     // Settings tab state
@@ -297,6 +319,8 @@ impl XConversionApp {
             keep_open: false,
             banner: None,
             pending_files: Vec::new(),
+            pending_total_bytes: 0,
+            pending_compat: CachedBatchCompat::default(),
             quick_preset_id: String::new(),
             quick_transforms_open: false,
             settings_section: SettingsSection::General,
@@ -337,10 +361,30 @@ impl XConversionApp {
             .resolve_with_system(self.system_lang_tag.as_deref())
     }
 
-    fn sync_quick_preset_to_files(&mut self) {
+    fn refresh_pending_cache(&mut self) {
+        self.pending_total_bytes = self.pending_files.iter().map(|f| f.size_bytes).sum();
+        let paths: Vec<PathBuf> = self.pending_files.iter().map(|f| f.path.clone()).collect();
+        let compat = self.config.analyze_batch_compatibility(&paths);
+        self.pending_compat = CachedBatchCompat {
+            compatible_ids: compat.compatible.iter().map(|p| p.id.clone()).collect(),
+            primary: compat
+                .primary
+                .iter()
+                .map(|p| (p.id.clone(), short_preset_label(p), p.category.clone()))
+                .collect(),
+            transforms: compat
+                .transforms
+                .iter()
+                .map(|p| (p.id.clone(), p.display_sidebar_name()))
+                .collect(),
+            input_extensions: compat.input_extensions,
+            unsupported_extensions: compat.unsupported_extensions,
+            mixed_incompatible: compat.mixed_incompatible,
+            suggested_extra_packs: compat.suggested_extra_packs,
+        };
         self.quick_preset_id = self
             .config
-            .recommended_preset_for_batch(&self.pending_files, &self.quick_preset_id)
+            .recommended_preset_for_batch(&paths, &self.quick_preset_id)
             .unwrap_or_default();
     }
 
@@ -406,7 +450,15 @@ impl XConversionApp {
         let in_flight = Arc::clone(&self.refresh_in_flight);
         tokio::spawn(async move {
             let mgr = EngineManager::new(paths.clone());
-            let engine = mgr.status(prefer_managed).await;
+            let paths_bg = paths.clone();
+            let (engine, blocking) = tokio::join!(
+                mgr.status(prefer_managed),
+                tokio::task::spawn_blocking(move || {
+                    let integration = OsIntegration::status();
+                    let extras = ExtrasManager::new(paths_bg).status_all(&config_snap);
+                    (integration, extras)
+                })
+            );
             let gpu = if let Some(ref ff) = engine.ffmpeg_path {
                 let sig = engine.version_line.as_deref().unwrap_or("ffmpeg");
                 if !force_reprobe {
@@ -426,13 +478,6 @@ impl XConversionApp {
             } else {
                 None
             };
-            let paths_bg = paths.clone();
-            let blocking = tokio::task::spawn_blocking(move || {
-                let integration = OsIntegration::status();
-                let extras = ExtrasManager::new(paths_bg).status_all(&config_snap);
-                (integration, extras)
-            })
-            .await;
             if let Ok((integration, extras)) = blocking {
                 let _ = tx.send(WorkerSignal::StatusRefreshed {
                     engine,
@@ -482,6 +527,15 @@ impl XConversionApp {
         let config = self.config.clone();
         let tx = self.tx.clone();
         let cancel = Arc::clone(&self.cancel_flag);
+        let cached_engine = self.engine_status.as_ref().and_then(|st| {
+            match (&st.ffmpeg_path, &st.ffprobe_path) {
+                (Some(ff), Some(fp)) if ff.exists() && fp.exists() => {
+                    Some((ff.clone(), fp.clone(), st.version_line.clone().unwrap_or_else(|| "ffmpeg".into())))
+                }
+                _ => None,
+            }
+        });
+        let cached_gpu = self.gpu_caps.clone();
 
         let jobs: Vec<ConversionJob> = valid_files
             .into_iter()
@@ -495,37 +549,45 @@ impl XConversionApp {
 
         tokio::spawn(async move {
             let (ff, fp, gpu) = if ConversionManager::needs_ffmpeg(&jobs) {
-                let engine = EngineManager::new(paths.clone());
-                let tx_dl = tx.clone();
-                let ensured = engine
-                    .ensure_ffmpeg(config.prefer_managed_ffmpeg, move |prog| {
-                        let _ = tx_dl.send(WorkerSignal::EngineDownload(prog));
-                    })
-                    .await;
+                let (ff, fp, sig) = if let Some(cached) = cached_engine {
+                    cached
+                } else {
+                    let engine = EngineManager::new(paths.clone());
+                    let tx_dl = tx.clone();
+                    let ensured = engine
+                        .ensure_ffmpeg(config.prefer_managed_ffmpeg, move |prog| {
+                            let _ = tx_dl.send(WorkerSignal::EngineDownload(prog));
+                        })
+                        .await;
 
-                let (ff, fp, sig) = match ensured {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = tx.send(WorkerSignal::EngineError(format!(
-                            "Falha ao preparar FFmpeg: {e}"
-                        )));
-                        let _ = tx.send(WorkerSignal::BatchFinished);
-                        return;
+                    match ensured {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = tx.send(WorkerSignal::EngineError(format!(
+                                "Falha ao preparar FFmpeg: {e}"
+                            )));
+                            let _ = tx.send(WorkerSignal::BatchFinished);
+                            return;
+                        }
                     }
                 };
 
-                let gpu = match GpuCapabilities::load_cached(&paths, &sig) {
-                    Some(c) => c,
-                    None => {
-                        let _ = tx.send(WorkerSignal::EngineDownload(DownloadProgress {
-                            stage: "Detectando aceleracao de hardware da GPU...".into(),
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            speed_bps: 0,
-                        }));
-                        let c = GpuCapabilities::probe(&ff, &sig).await;
-                        let _ = c.save_cache(&paths);
-                        c
+                let gpu = if let Some(c) = cached_gpu.filter(|c| c.ffmpeg_signature == sig) {
+                    c
+                } else {
+                    match GpuCapabilities::load_cached(&paths, &sig) {
+                        Some(c) => c,
+                        None => {
+                            let _ = tx.send(WorkerSignal::EngineDownload(DownloadProgress {
+                                stage: "Detectando aceleracao de hardware da GPU...".into(),
+                                downloaded_bytes: 0,
+                                total_bytes: None,
+                                speed_bps: 0,
+                            }));
+                            let c = GpuCapabilities::probe(&ff, &sig).await;
+                            let _ = c.save_cache(&paths);
+                            c
+                        }
                     }
                 };
 
@@ -629,26 +691,45 @@ impl XConversionApp {
                         self.banner = Some(msg);
                     }
                     return task.map(Message::Compactor);
-                } else if path.is_file() && !self.pending_files.contains(&path) {
-                    if !self.is_busy {
-                        self.jobs.clear();
-                    }
-                    self.pending_files.push(path);
-                    self.sync_quick_preset_to_files();
+                } else {
                     self.tab = DashTab::Converter;
+                    let fallback = lang.pick("ARQ", "FILE").to_string();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let mut raw = Vec::new();
+                                if path.is_file() {
+                                    raw.push(path);
+                                } else if path.is_dir() {
+                                    collect_paths_recursive(&path, &mut raw);
+                                }
+                                build_pending_files(raw, &fallback)
+                            })
+                            .await
+                            .unwrap_or_default()
+                        },
+                        Message::FilesLoaded,
+                    );
                 }
             }
             Message::Compactor(cmsg) => {
                 if let CompactorMsg::SendToConverter(path) = cmsg {
-                    if !self.is_busy {
-                        self.jobs.clear();
-                    }
-                    if path.is_file() && !self.pending_files.contains(&path) {
-                        self.pending_files.push(path);
-                    }
-                    self.sync_quick_preset_to_files();
                     self.tab = DashTab::Converter;
-                    return Task::none();
+                    let fallback = lang.pick("ARQ", "FILE").to_string();
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                if path.is_file() {
+                                    build_pending_files(vec![path], &fallback)
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                            .await
+                            .unwrap_or_default()
+                        },
+                        Message::FilesLoaded,
+                    );
                 }
                 let ff = self
                     .engine_status
@@ -663,18 +744,22 @@ impl XConversionApp {
             }
             Message::SwitchTab(tab) => {
                 self.tab = tab;
-                if tab == DashTab::Settings {
+                if tab == DashTab::Settings && self.engine_status.is_none() {
                     self.spawn_refresh_status(false);
                 }
             }
             Message::SelectSettingsSection(section) => {
                 self.settings_section = section;
-                self.spawn_refresh_status(false);
+                if self.engine_status.is_none() {
+                    self.spawn_refresh_status(false);
+                }
             }
             Message::OpenExtrasSettings => {
                 self.tab = DashTab::Settings;
                 self.settings_section = SettingsSection::Extras;
-                self.spawn_refresh_status(false);
+                if self.engine_status.is_none() {
+                    self.spawn_refresh_status(false);
+                }
             }
             Message::DismissBanner => {
                 self.banner = None;
@@ -721,23 +806,30 @@ impl XConversionApp {
                 let title = lang
                     .pick("Selecionar arquivos para converter", "Select files to convert")
                     .to_string();
+                let fallback = lang.pick("ARQ", "FILE").to_string();
                 return Task::perform(
                     async move {
                         let picked = rfd::AsyncFileDialog::new()
                             .set_title(&title)
                             .pick_files()
                             .await;
-                        picked
-                            .map(|list| list.into_iter().map(|h| h.path().to_path_buf()).collect())
+                        let Some(list) = picked else {
+                            return Vec::new();
+                        };
+                        let paths: Vec<PathBuf> =
+                            list.into_iter().map(|h| h.path().to_path_buf()).collect();
+                        tokio::task::spawn_blocking(move || build_pending_files(paths, &fallback))
+                            .await
                             .unwrap_or_default()
                     },
-                    Message::FilesPicked,
+                    Message::FilesLoaded,
                 );
             }
             Message::PickFolderConvert => {
                 let title = lang
                     .pick("Selecionar pasta para converter", "Select folder to convert")
                     .to_string();
+                let fallback = lang.pick("ARQ", "FILE").to_string();
                 return Task::perform(
                     async move {
                         let picked = rfd::AsyncFileDialog::new()
@@ -751,29 +843,34 @@ impl XConversionApp {
                         tokio::task::spawn_blocking(move || {
                             let mut out = Vec::new();
                             collect_paths_recursive(&folder, &mut out);
-                            out
+                            build_pending_files(out, &fallback)
                         })
                         .await
                         .unwrap_or_default()
                     },
-                    Message::FilesPicked,
+                    Message::FilesLoaded,
                 );
             }
-            Message::FilesPicked(files) => {
-                if !files.is_empty() && !self.is_busy {
+            Message::FilesLoaded(files) => {
+                if files.is_empty() {
+                    return Task::none();
+                }
+                if !self.is_busy {
                     self.jobs.clear();
                 }
+                let mut seen: HashSet<PathBuf> =
+                    self.pending_files.iter().map(|f| f.path.clone()).collect();
                 for f in files {
-                    if !self.pending_files.contains(&f) {
+                    if seen.insert(f.path.clone()) {
                         self.pending_files.push(f);
                     }
                 }
-                self.sync_quick_preset_to_files();
+                self.refresh_pending_cache();
             }
             Message::RemovePendingFile(idx) => {
                 if !self.is_busy && idx < self.pending_files.len() {
                     self.pending_files.remove(idx);
-                    self.sync_quick_preset_to_files();
+                    self.refresh_pending_cache();
                 }
             }
             Message::EditSelectedQuickPreset => {
@@ -790,16 +887,18 @@ impl XConversionApp {
             }
             Message::ClearPendingFiles => {
                 self.pending_files.clear();
+                self.pending_total_bytes = 0;
+                self.pending_compat = CachedBatchCompat::default();
                 self.jobs.clear();
                 self.quick_preset_id.clear();
                 self.quick_transforms_open = false;
             }
             Message::StartDashboardConversion => {
-                let compat = self.config.analyze_batch_compatibility(&self.pending_files);
-                if !compat
-                    .compatible
+                if !self
+                    .pending_compat
+                    .compatible_ids
                     .iter()
-                    .any(|p| p.id == self.quick_preset_id)
+                    .any(|id| id == &self.quick_preset_id)
                 {
                     self.banner = Some(
                         lang.pick(
@@ -810,7 +909,7 @@ impl XConversionApp {
                     );
                     return Task::none();
                 }
-                let files = self.pending_files.clone();
+                let files: Vec<PathBuf> = self.pending_files.iter().map(|f| f.path.clone()).collect();
                 let preset = self.quick_preset_id.clone();
                 self.launch_conversion(preset, files);
             }
@@ -931,6 +1030,9 @@ impl XConversionApp {
                         self.selected_preset_idx = self.config.presets.len() - 1;
                     }
                     self.sync_preset_inputs();
+                    if !self.pending_files.is_empty() {
+                        self.refresh_pending_cache();
+                    }
                     self.presets_dirty = true;
                 }
             }
@@ -960,11 +1062,17 @@ impl XConversionApp {
                     p.enabled = val;
                     self.presets_dirty = true;
                 }
+                if !self.pending_files.is_empty() {
+                    self.refresh_pending_cache();
+                }
             }
             Message::ChangeOutputFormat(fmt) => {
                 if let Some(p) = self.selected_preset_mut() {
                     p.sync_from_output_format(fmt);
                     self.presets_dirty = true;
+                }
+                if !self.pending_files.is_empty() {
+                    self.refresh_pending_cache();
                 }
             }
             Message::ChangeQuality(q) => {
@@ -1083,6 +1191,9 @@ impl XConversionApp {
                     }
                     self.presets_dirty = true;
                 }
+                if !self.pending_files.is_empty() {
+                    self.refresh_pending_cache();
+                }
             }
             Message::ToggleInputGroup(group_name, checked) => {
                 let groups = all_known_input_groups();
@@ -1099,13 +1210,16 @@ impl XConversionApp {
                         }
                         self.presets_dirty = true;
                     }
+                    if !self.pending_files.is_empty() {
+                        self.refresh_pending_cache();
+                    }
                 }
             }
             Message::ResetPresets => {
                 self.config.reset_presets();
                 self.selected_preset_idx = 0;
                 self.sync_preset_inputs();
-                self.sync_quick_preset_to_files();
+                self.refresh_pending_cache();
                 self.presets_dirty = true;
                 self.banner = Some(
                     lang.pick(
@@ -1307,6 +1421,9 @@ impl XConversionApp {
                         if self.selected_preset_idx >= self.config.presets.len() {
                             self.selected_preset_idx = self.config.presets.len().saturating_sub(1);
                         }
+                        if !self.pending_files.is_empty() {
+                            self.refresh_pending_cache();
+                        }
                         self.extras_statuses = mgr.status_all(&self.config);
                         self.integration_status = OsIntegration::status();
                         self.banner = Some(msg);
@@ -1352,13 +1469,13 @@ impl XConversionApp {
                 ConversionEvent::Started {
                     job_id, backend, ..
                 } => {
-                    if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+                    if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.backend = Some(backend);
                         j.phase = JobPhase::Running(ProgressMetrics::default());
                     }
                 }
                 ConversionEvent::Progress { job_id, metrics } => {
-                    if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+                    if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.phase = JobPhase::Running(metrics);
                     }
                 }
@@ -1369,7 +1486,7 @@ impl XConversionApp {
                 }
                 ConversionEvent::Completed { job_id, result } => {
                     let output_count = result.output_count();
-                    if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+                    if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.output = result.output;
                         j.backend = Some(result.backend);
                         j.phase = JobPhase::Completed {
@@ -1381,12 +1498,12 @@ impl XConversionApp {
                     }
                 }
                 ConversionEvent::Failed { job_id, error } => {
-                    if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+                    if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.phase = JobPhase::Failed(error);
                     }
                 }
                 ConversionEvent::Cancelled { job_id } => {
-                    if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+                    if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.phase = JobPhase::Cancelled;
                     }
                 }
@@ -1427,6 +1544,9 @@ impl XConversionApp {
                 self.config = config;
                 if self.selected_preset_idx >= self.config.presets.len() {
                     self.selected_preset_idx = self.config.presets.len().saturating_sub(1);
+                }
+                if !self.pending_files.is_empty() {
+                    self.refresh_pending_cache();
                 }
                 self.presets_dirty = false;
                 self.extras_statuses = statuses;
@@ -2414,12 +2534,13 @@ impl XConversionApp {
         }
 
         // Case B: Active state — 2-column layout (Left: queue/jobs | Right: dynamic compatible formats)
-        let compat = self.config.analyze_batch_compatibility(&self.pending_files);
+        let compat = &self.pending_compat;
         let selected_preset = compat
-            .compatible
+            .compatible_ids
             .iter()
-            .copied()
-            .find(|p| p.id == self.quick_preset_id);
+            .any(|id| id == &self.quick_preset_id)
+            .then(|| self.config.find_preset(&self.quick_preset_id))
+            .flatten();
 
         // === LEFT COLUMN: Queue / Jobs ===
         let clear_btn = if !self.is_busy {
@@ -2448,11 +2569,7 @@ impl XConversionApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let total_bytes: u64 = self
-            .pending_files
-            .iter()
-            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-            .sum();
+        let total_bytes = self.pending_total_bytes;
 
         let mut ext_pills = row![].spacing(4).align_y(Alignment::Center);
         for ext in compat.input_extensions.iter().take(4) {
@@ -2482,26 +2599,13 @@ impl XConversionApp {
         let list_area: Element<'_, Message> = if self.jobs.is_empty() {
             let mut files_col = column![].spacing(6);
             for (idx, f) in self.pending_files.iter().enumerate() {
-                let name = f
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("arquivo");
-                let ext_badge = f
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_uppercase())
-                    .unwrap_or_else(|| lang.pick("ARQ", "FILE").into());
-                let size_txt = std::fs::metadata(f)
-                    .map(|m| format_bytes(m.len()))
-                    .unwrap_or_else(|_| "--".into());
-
                 let mut item_row = row![
-                    container(text(ext_badge).size(10).color(theme::TEXT_MUTED))
+                    container(text(&f.ext_badge).size(10).color(theme::TEXT_MUTED))
                         .padding([2, 6])
                         .style(theme::pill_style(theme::BORDER_SUBTLE, theme::TEXT_MUTED)),
-                    text(name).size(13).color(theme::TEXT_PRIMARY),
+                    text(&f.name).size(13).color(theme::TEXT_PRIMARY),
                     Space::with_width(Length::Fill),
-                    text(size_txt).size(11).color(theme::TEXT_MUTED),
+                    text(&f.size_label).size(11).color(theme::TEXT_MUTED),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
@@ -2614,8 +2718,8 @@ impl XConversionApp {
 
         // === RIGHT COLUMN: Dynamic Compatible Output Format Panel ===
         let avail_label = match lang {
-            ResolvedLanguage::PtBr => format!("{} disponíveis", compat.compatible.len()),
-            ResolvedLanguage::En => format!("{} available", compat.compatible.len()),
+            ResolvedLanguage::PtBr => format!("{} disponíveis", compat.compatible_ids.len()),
+            ResolvedLanguage::En => format!("{} available", compat.compatible_ids.len()),
         };
         let right_header = row![
             text(lang.pick("Formato de saída", "Output format"))
@@ -2630,7 +2734,7 @@ impl XConversionApp {
 
         let mut right_body = column![].spacing(12);
 
-        if compat.compatible.is_empty() {
+        if compat.compatible_ids.is_empty() {
             if compat.mixed_incompatible {
                 let exts_list = compat
                     .input_extensions
@@ -2742,21 +2846,17 @@ impl XConversionApp {
         } else {
             // Group primary compatible presets by category
             let cat_order = ["Image", "Video", "Audio", "Document", "Data", "Archive"];
-            let mut has_any_cat_header = false;
             let distinct_cats = cat_order
                 .iter()
-                .filter(|c| compat.primary.iter().any(|p| p.category == **c))
+                .filter(|c| compat.primary.iter().any(|(_, _, cat)| cat == **c))
                 .count();
-            if distinct_cats > 1 {
-                has_any_cat_header = true;
-            }
+            let has_any_cat_header = distinct_cats > 1;
 
             for cat in cat_order {
-                let items: Vec<&Preset> = compat
+                let items: Vec<&(String, String, String)> = compat
                     .primary
                     .iter()
-                    .copied()
-                    .filter(|p| p.category == cat)
+                    .filter(|(_, _, c)| c == cat)
                     .collect();
                 if items.is_empty() {
                     continue;
@@ -2771,10 +2871,9 @@ impl XConversionApp {
                 let mut grid = column![].spacing(6);
                 for chunk in items.chunks(3) {
                     let mut r = row![].spacing(6);
-                    for p in chunk {
-                        let active = p.id == self.quick_preset_id;
-                        let short = short_preset_label(p);
-                        let pid = p.id.clone();
+                    for (id, short, _) in chunk {
+                        let active = *id == self.quick_preset_id;
+                        let pid = id.clone();
                         r = r.push(
                             button(
                                 container(text(short).size(11))
@@ -2824,11 +2923,11 @@ impl XConversionApp {
 
                 if self.quick_transforms_open {
                     let mut tcol = column![].spacing(4);
-                    for p in &compat.transforms {
-                        let active = p.id == self.quick_preset_id;
-                        let pid = p.id.clone();
+                    for (id, label) in &compat.transforms {
+                        let active = *id == self.quick_preset_id;
+                        let pid = id.clone();
                         tcol = tcol.push(
-                            button(text(p.display_sidebar_name()).size(11))
+                            button(text(label).size(11))
                                 .padding([6, 10])
                                 .width(Length::Fill)
                                 .style(theme::segment_button(active))
@@ -3469,6 +3568,45 @@ fn format_size_mb(mb: f32) -> String {
     } else {
         format!("{mb:.1}")
     }
+}
+
+fn find_job_mut(jobs: &mut [JobCard], job_id: usize) -> Option<&mut JobCard> {
+    if jobs.get(job_id).is_some_and(|j| j.id == job_id) {
+        return jobs.get_mut(job_id);
+    }
+    jobs.iter_mut().find(|j| j.id == job_id)
+}
+
+fn build_pending_files(paths: Vec<PathBuf>, ext_fallback: &str) -> Vec<PendingFile> {
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let size_bytes = meta.len();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("arquivo")
+                .to_string();
+            let ext_badge = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+                .map(|e| e.to_ascii_uppercase())
+                .unwrap_or_else(|| ext_fallback.to_string());
+            let size_label = format_bytes(size_bytes);
+            Some(PendingFile {
+                path,
+                name,
+                ext_badge,
+                size_bytes,
+                size_label,
+            })
+        })
+        .collect()
 }
 
 fn collect_paths_recursive(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -228,8 +228,9 @@ impl GpuCapabilities {
     /// Probes ALL available hardware encoders across NVIDIA, AMD, Intel, Linux VAAPI, and Windows MediaFoundation
     /// using a real 2-frame hardware test encode so multi-GPU PCs and all major vendors work reliably.
     pub async fn probe(ffmpeg_path: &Path, ffmpeg_signature: &str) -> Self {
-        let detected_gpus = detect_system_gpus().await;
-        let available_list = list_ffmpeg_encoders(ffmpeg_path).await.unwrap_or_default();
+        let (detected_gpus, available_res) =
+            tokio::join!(detect_system_gpus(), list_ffmpeg_encoders(ffmpeg_path));
+        let available_list = available_res.unwrap_or_default();
 
         struct ProbeSpec<'a> {
             codec: VideoCodec,
@@ -391,9 +392,47 @@ impl GpuCapabilities {
             });
         }
 
+        let has_detected_gpu = !detected_gpus.is_empty();
+        let filtered: Vec<ProbeSpec<'_>> = candidates
+            .into_iter()
+            .filter(|spec| {
+                if !available_list.contains(spec.name) {
+                    return false;
+                }
+                if has_detected_gpu
+                    && matches!(
+                        spec.vendor,
+                        GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel
+                    )
+                {
+                    return detected_gpus.iter().any(|g| g.vendor == spec.vendor);
+                }
+                true
+            })
+            .collect();
+
+        let probe_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let probe_results = futures_util::future::join_all(filtered.iter().map(|spec| {
+            let sem = std::sync::Arc::clone(&probe_sem);
+            async move {
+                let _permit = match sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return false,
+                };
+                test_encoder_2frames(
+                    ffmpeg_path,
+                    spec.name,
+                    spec.pix_fmt,
+                    spec.vaapi_device.as_deref(),
+                )
+                .await
+            }
+        }))
+        .await;
+
         let mut working: Vec<HardwareEncoder> = Vec::new();
-        for spec in candidates {
-            if !available_list.contains(spec.name) {
+        for (spec, ok) in filtered.into_iter().zip(probe_results) {
+            if !ok {
                 continue;
             }
             // Keep at most one verified encoder per (codec, vendor) pair (e.g. QSV beats VAAPI for Intel if both work)
@@ -403,22 +442,13 @@ impl GpuCapabilities {
             {
                 continue;
             }
-            if test_encoder_2frames(
-                ffmpeg_path,
-                spec.name,
-                spec.pix_fmt,
-                spec.vaapi_device.as_deref(),
-            )
-            .await
-            {
-                working.push(HardwareEncoder {
-                    codec: spec.codec,
-                    ffmpeg_name: spec.name.to_string(),
-                    vendor: spec.vendor,
-                    badge: spec.badge.to_string(),
-                    device_path: spec.vaapi_device,
-                });
-            }
+            working.push(HardwareEncoder {
+                codec: spec.codec,
+                ffmpeg_name: spec.name.to_string(),
+                vendor: spec.vendor,
+                badge: spec.badge.to_string(),
+                device_path: spec.vaapi_device,
+            });
         }
 
         let primary_vendor = working

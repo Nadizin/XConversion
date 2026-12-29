@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 license = "MIT"
 
@@ -50,6 +50,12 @@ strip = true
 panic = "abort"
 
 [profile.release.package.xcompactor-core]
+opt-level = 3
+
+[profile.release.package.xconversion-core]
+opt-level = 3
+
+[profile.release.package.image]
 opt-level = 3
 
 [profile.dev.package."*"]

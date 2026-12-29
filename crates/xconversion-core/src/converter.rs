@@ -125,7 +125,20 @@ pub struct ConversionManager {
     ffprobe_path: Option<PathBuf>,
     gpu: Arc<GpuCapabilities>,
     config: Arc<AppConfig>,
-    semaphore: Arc<Semaphore>,
+    ffmpeg_semaphore: Arc<Semaphore>,
+    native_semaphore: Arc<Semaphore>,
+}
+
+fn is_native_job(job: &ConversionJob) -> bool {
+    let cat = job.preset.category.as_str();
+    if matches!(cat, "Data" | "Archive") {
+        return true;
+    }
+    if cat == "Document" {
+        return job.preset.output_format == OutputFormat::Pdf
+            && can_decode_natively(&job.input);
+    }
+    can_convert_natively(&job.input, &job.preset)
 }
 
 impl ConversionManager {
@@ -135,7 +148,11 @@ impl ConversionManager {
         gpu: Option<GpuCapabilities>,
         config: AppConfig,
     ) -> Self {
-        let concurrency = config.max_concurrent_gpu_jobs.clamp(1, 8);
+        let gpu_concurrency = config.max_concurrent_gpu_jobs.clamp(1, 8);
+        let native_concurrency = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 12);
         let default_gpu = gpu.unwrap_or(GpuCapabilities {
             cache_version: 2,
             ffmpeg_signature: String::new(),
@@ -150,7 +167,8 @@ impl ConversionManager {
             ffprobe_path,
             gpu: Arc::new(default_gpu),
             config: Arc::new(config),
-            semaphore: Arc::new(Semaphore::new(concurrency)),
+            ffmpeg_semaphore: Arc::new(Semaphore::new(gpu_concurrency)),
+            native_semaphore: Arc::new(Semaphore::new(native_concurrency)),
         }
     }
 
@@ -190,7 +208,11 @@ impl ConversionManager {
             let ffprobe = self.ffprobe_path.clone();
             let gpu = Arc::clone(&self.gpu);
             let config = Arc::clone(&self.config);
-            let sem = Arc::clone(&self.semaphore);
+            let sem = if is_native_job(&job) {
+                Arc::clone(&self.native_semaphore)
+            } else {
+                Arc::clone(&self.ffmpeg_semaphore)
+            };
             let tx_clone = tx.clone();
             let cancel = Arc::clone(&cancel_flag);
 

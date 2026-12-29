@@ -3,7 +3,7 @@ use iced::widget::{
     text, text_input, toggler, Space,
 };
 use iced::{Alignment, Color, Element, Length, Task};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -492,8 +492,9 @@ impl Default for CompactorState {
 
 impl CompactorState {
     pub fn add_entries(&mut self, entries: Vec<(PathBuf, u64)>) {
+        let mut seen: HashSet<PathBuf> = self.queue.iter().map(|i| i.path.clone()).collect();
         for (p, size_bytes) in entries {
-            if self.queue.iter().any(|item| item.path == p) {
+            if !seen.insert(p.clone()) {
                 continue;
             }
             let name = p

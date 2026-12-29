@@ -53,7 +53,7 @@ impl EngineManager {
         let managed_ffprobe = self.paths.ffprobe_bin();
 
         if managed_ffmpeg.exists() && managed_ffprobe.exists() {
-            let ver = read_ffmpeg_version(&managed_ffmpeg).await.ok();
+            let ver = read_ffmpeg_version_cached(&self.paths, &managed_ffmpeg).await;
             return EngineStatus {
                 installed: true,
                 managed: true,
@@ -65,7 +65,7 @@ impl EngineManager {
 
         if !prefer_managed {
             if let Some((sys_ff, sys_fp)) = find_system_ffmpeg().await {
-                let ver = read_ffmpeg_version(&sys_ff).await.ok();
+                let ver = read_ffmpeg_version_cached(&self.paths, &sys_ff).await;
                 return EngineStatus {
                     installed: true,
                     managed: false,
@@ -192,6 +192,7 @@ impl EngineManager {
         .await??;
 
         let _ = std::fs::remove_file(&tmp_archive);
+        let _ = std::fs::remove_file(version_cache_file(&self.paths));
 
         on_progress(DownloadProgress {
             stage: "Motor FFmpeg pronto!".into(),
@@ -211,6 +212,10 @@ impl EngineManager {
         let cache = self.paths.gpu_cache_file();
         if cache.exists() {
             let _ = std::fs::remove_file(&cache);
+        }
+        let ver_cache = version_cache_file(&self.paths);
+        if ver_cache.exists() {
+            let _ = std::fs::remove_file(&ver_cache);
         }
         Ok(())
     }
@@ -338,6 +343,68 @@ fn extract_ffmpeg_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
 #[cfg(not(all(unix, not(target_os = "android"))))]
 fn extract_ffmpeg_tar_xz(_archive_path: &Path, _dest_dir: &Path) -> Result<()> {
     Err(anyhow!("tar.xz nao esperado no Windows"))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FfmpegVersionCache {
+    path: String,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    version_line: String,
+}
+
+fn version_cache_file(paths: &AppPaths) -> PathBuf {
+    paths.cache_dir.join("ffmpeg_version_cache.json")
+}
+
+fn ffmpeg_meta_key(ffmpeg_path: &Path) -> Option<(String, u64, u64, u32)> {
+    let meta = std::fs::metadata(ffmpeg_path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let path_str = ffmpeg_path
+        .canonicalize()
+        .unwrap_or_else(|_| ffmpeg_path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    Some((path_str, meta.len(), mtime.as_secs(), mtime.subsec_nanos()))
+}
+
+async fn read_ffmpeg_version_cached(paths: &AppPaths, ffmpeg_path: &Path) -> Option<String> {
+    let cache_path = version_cache_file(paths);
+    let key = ffmpeg_meta_key(ffmpeg_path);
+    if let Some((ref path_str, len, mtime_secs, mtime_nanos)) = key {
+        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+            if let Ok(cached) = serde_json::from_str::<FfmpegVersionCache>(&raw) {
+                if cached.path == *path_str
+                    && cached.len == len
+                    && cached.mtime_secs == mtime_secs
+                    && cached.mtime_nanos == mtime_nanos
+                {
+                    return Some(cached.version_line);
+                }
+            }
+        }
+    }
+
+    let version_line = read_ffmpeg_version(ffmpeg_path).await.ok()?;
+    if let Some((path, len, mtime_secs, mtime_nanos)) = key {
+        let _ = paths.ensure_dirs();
+        let entry = FfmpegVersionCache {
+            path,
+            len,
+            mtime_secs,
+            mtime_nanos,
+            version_line: version_line.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&entry) {
+            let _ = std::fs::write(&cache_path, json);
+        }
+    }
+    Some(version_line)
 }
 
 pub async fn read_ffmpeg_version(ffmpeg_path: &Path) -> Result<String> {

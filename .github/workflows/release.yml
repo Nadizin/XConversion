@@ -147,7 +147,7 @@ jobs:
 
       - name: Download bundled Android FFmpeg (arm64-v8a + armeabi-v7a)
         run: |
-          FFMPEG_REF="864791ae478e5e32194722337286790829c0a689"
+          FFMPEG_REF="d725d5c9a18c3a99a13ee0308bf78275dc310760"
           for ABI in arm64-v8a armeabi-v7a; do
             mkdir -p "build/ffmpeg/lib/$ABI"
             for FILE in libffmpeg.so libffprobe.so libffmpeg.zip.so; do

@@ -50,10 +50,13 @@
 
 ## Sobre o Projeto
 
-[![XConversion Presets][product-screenshot]][repo-url]
+<p align="center">
+  <img src="packaging/assets/screenshot-ui.png" alt="XConversion Desktop" height="390">&nbsp;&nbsp;
+  <img src="packaging/assets/screenshot-android.png" alt="XConversion Android" height="390">
+</p>
 
 <details>
-  <summary>Ver mais capturas de tela</summary>
+  <summary>Ver mais capturas de tela (Desktop)</summary>
   <br />
   <table>
     <tr>

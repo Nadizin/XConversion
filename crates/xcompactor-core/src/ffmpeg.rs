@@ -86,10 +86,18 @@ fn gather_candidates(name: &str) -> Vec<PathBuf> {
                 if candidate.is_file() {
                     out.push(candidate);
                 }
+                let so_candidate = parent.join(format!("lib{name}.so"));
+                if so_candidate.is_file() {
+                    out.push(so_candidate);
+                }
             } else if custom.is_dir() {
                 let candidate = custom.join(&exe_name);
                 if candidate.is_file() {
                     out.push(candidate);
+                }
+                let so_candidate = custom.join(format!("lib{name}.so"));
+                if so_candidate.is_file() {
+                    out.push(so_candidate);
                 }
             }
         }

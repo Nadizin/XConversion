@@ -40,6 +40,128 @@ pub fn internal_data_dir() -> Option<PathBuf> {
     with_app(|app| app.internal_data_path()).flatten()
 }
 
+pub fn native_lib_dir() -> Option<PathBuf> {
+    with_app(|app| {
+        with_activity(app, |env, activity| -> jni::errors::Result<Option<PathBuf>> {
+            let value = env.call_method(activity, "getNativeLibDir", "()Ljava/lang/String;", &[])?;
+            let obj = value.l()?;
+            if obj.as_raw().is_null() {
+                return Ok(None);
+            }
+            let s = JString::from(obj);
+            let text: String = env.get_string(&s)?.into();
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(PathBuf::from(text)))
+            }
+        })
+    })
+    .flatten()
+    .flatten()
+}
+
+/// Extracts bundled Termux FFmpeg shared libraries (preserving Unix symlinks),
+/// sets `LD_LIBRARY_PATH`, and registers `libffmpeg.so` with `xcompactor-core`.
+pub fn setup_bundled_ffmpeg() -> Result<(PathBuf, PathBuf), String> {
+    let native_dir = native_lib_dir().ok_or_else(|| "nativeLibraryDir indisponivel".to_string())?;
+    let ffmpeg = native_dir.join("libffmpeg.so");
+    let ffprobe = native_dir.join("libffprobe.so");
+    if !ffmpeg.is_file() || !ffprobe.is_file() {
+        return Err("FFmpeg embarcado ausente no APK".into());
+    }
+
+    let lib_zip = native_dir.join("libffmpeg.zip.so");
+    let base = internal_data_dir().unwrap_or_else(|| std::env::temp_dir().join("xconversion"));
+    let libs_root = base.join("ffmpeg_libs");
+
+    if lib_zip.is_file() {
+        let zip_len = std::fs::metadata(&lib_zip).map(|m| m.len()).unwrap_or(0);
+        let version_str = zip_len.to_string();
+        let marker = libs_root.join(".version");
+        let up_to_date = std::fs::read_to_string(&marker)
+            .ok()
+            .as_deref()
+            == Some(version_str.as_str());
+
+        if !up_to_date {
+            let _ = std::fs::remove_dir_all(&libs_root);
+            std::fs::create_dir_all(&libs_root)
+                .map_err(|e| format!("Falha ao criar pasta de libs FFmpeg: {e}"))?;
+
+            let file = std::fs::File::open(&lib_zip)
+                .map_err(|e| format!("Falha ao abrir libffmpeg.zip.so: {e}"))?;
+            let mut archive = zip::ZipArchive::new(file)
+                .map_err(|e| format!("Falha ao ler libffmpeg.zip.so: {e}"))?;
+
+            for i in 0..archive.len() {
+                let mut entry = archive
+                    .by_index(i)
+                    .map_err(|e| format!("Falha ao ler entrada #{i} do FFmpeg: {e}"))?;
+                let raw_name = entry.name().to_string();
+                if raw_name.is_empty() || raw_name.contains("..") {
+                    continue;
+                }
+                let rel = raw_name.trim_start_matches('/');
+                if rel.is_empty() {
+                    continue;
+                }
+                let dest = libs_root.join(rel);
+
+                if entry.is_dir() {
+                    std::fs::create_dir_all(&dest)
+                        .map_err(|e| format!("Falha ao criar diretorio {}: {e}", dest.display()))?;
+                    continue;
+                }
+
+                let is_symlink = entry
+                    .unix_mode()
+                    .is_some_and(|m| (m & 0o170000) == 0o120000);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!("Falha ao criar diretorio {}: {e}", parent.display())
+                    })?;
+                }
+                if is_symlink {
+                    use std::io::Read;
+                    let mut target = String::new();
+                    entry
+                        .read_to_string(&mut target)
+                        .map_err(|e| format!("Falha ao ler symlink {rel}: {e}"))?;
+                    let _ = std::fs::remove_file(&dest);
+                    std::os::unix::fs::symlink(target.trim(), &dest).map_err(|e| {
+                        format!("Falha ao criar symlink {}: {e}", dest.display())
+                    })?;
+                } else {
+                    let mut out = std::fs::File::create(&dest)
+                        .map_err(|e| format!("Falha ao criar {}: {e}", dest.display()))?;
+                    std::io::copy(&mut entry, &mut out)
+                        .map_err(|e| format!("Falha ao extrair {}: {e}", dest.display()))?;
+                }
+            }
+
+            std::fs::write(&marker, version_str)
+                .map_err(|e| format!("Falha ao gravar marcador FFmpeg: {e}"))?;
+        }
+    }
+
+    let mut ld_parts: Vec<String> = Vec::new();
+    let usr_lib = libs_root.join("usr").join("lib");
+    if usr_lib.is_dir() {
+        ld_parts.push(usr_lib.to_string_lossy().into_owned());
+    }
+    ld_parts.push(native_dir.to_string_lossy().into_owned());
+    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
+        if !existing.is_empty() {
+            ld_parts.push(existing);
+        }
+    }
+    std::env::set_var("LD_LIBRARY_PATH", ld_parts.join(":"));
+    xcompactor_core::set_custom_ffmpeg_path(Some(ffmpeg.to_string_lossy().into_owned()));
+
+    Ok((ffmpeg, ffprobe))
+}
+
 pub fn pick_files() {
     with_app(|app| {
         with_activity(app, |env, activity| {

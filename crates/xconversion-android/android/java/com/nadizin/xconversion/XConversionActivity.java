@@ -90,6 +90,10 @@ public class XConversionActivity extends NativeActivity {
         decor.requestApplyInsets();
     }
 
+    public String getNativeLibDir() {
+        return getApplicationInfo().nativeLibraryDir;
+    }
+
     public int[] getInsetsDp() {
         float density = getResources().getDisplayMetrics().density;
         if (density <= 0f) {

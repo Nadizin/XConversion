@@ -27,6 +27,7 @@ log = "0.4"
 winit = "0.30"
 android_logger = "0.14"
 jni = "0.21"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [package.metadata.android]
 package = "com.nadizin.xconversion"
@@ -40,6 +41,7 @@ label = "XConversion"
 icon = "@mipmap/ic_launcher"
 theme = "@style/AppTheme"
 has_code = true
+extract_native_libs = true
 
 [package.metadata.android.application.activity]
 name = "com.nadizin.xconversion.XConversionActivity"

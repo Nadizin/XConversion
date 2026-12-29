@@ -7969,7 +7969,7 @@ dependencies = [
 
 [[package]]
 name = "xconversion-android"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "android_logger",
  "eframe",
@@ -7980,11 +7980,12 @@ dependencies = [
  "winit",
  "xcompactor-core",
  "xconversion-core",
+ "zip",
 ]
 
 [[package]]
 name = "xconversion-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -7996,7 +7997,7 @@ dependencies = [
 
 [[package]]
 name = "xconversion-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "csv",
@@ -8025,7 +8026,7 @@ dependencies = [
 
 [[package]]
 name = "xconversion-shell"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "windows 0.58.0",
  "windows-core 0.58.0",
@@ -8034,7 +8035,7 @@ dependencies = [
 
 [[package]]
 name = "xconversion-ui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",

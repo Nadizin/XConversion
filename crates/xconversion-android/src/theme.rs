@@ -54,16 +54,17 @@ pub fn apply_amoled_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.interact_size.y = 40.0;
-    style.spacing.button_padding = Vec2::new(12.0, 9.0);
+    style.wrap_mode = Some(egui::TextWrapMode::Wrap);
+    style.spacing.interact_size.y = 44.0;
+    style.spacing.button_padding = Vec2::new(12.0, 10.0);
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.scroll.bar_width = 6.0;
-    style.spacing.scroll.floating = false;
+    style.spacing.scroll.bar_width = 4.0;
+    style.spacing.scroll.floating = true;
     style.spacing.scroll.foreground_color = true;
     ctx.set_style(style);
 }
 
-pub fn card_frame() -> egui::Frame {
+pub fn surface_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -71,19 +72,18 @@ pub fn card_frame() -> egui::Frame {
         .inner_margin(Margin::same(12))
 }
 
-pub fn subcard_frame(active: bool) -> egui::Frame {
+pub fn banner_frame(border: Color32) -> egui::Frame {
     egui::Frame::new()
-        .fill(if active {
-            BG_ELEVATED
-        } else {
-            Color32::from_rgb(14, 14, 14)
-        })
-        .stroke(Stroke::new(
-            1.0_f32,
-            if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
-        ))
+        .fill(BG_ELEVATED)
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+}
+
+pub fn divider(ui: &mut egui::Ui) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, BORDER_SUBTLE);
 }
 
 pub fn pill(ui: &mut egui::Ui, label: &str, border: Color32, text_color: Color32) {
@@ -91,7 +91,7 @@ pub fn pill(ui: &mut egui::Ui, label: &str, border: Color32, text_color: Color32
         .fill(BG_ELEVATED)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(9, 3))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(label).size(10.5).color(text_color));
         });
@@ -101,14 +101,14 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Re
     let fill = if enabled {
         TEXT_PRIMARY
     } else {
-        Color32::from_rgb(44, 44, 44)
+        Color32::from_rgb(38, 38, 38)
     };
     let txt = if enabled { BG_PURE_BLACK } else { TEXT_MUTED };
-    let btn = egui::Button::new(RichText::new(label).size(14.0).strong().color(txt))
+    let btn = egui::Button::new(RichText::new(label).size(14.5).strong().color(txt))
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, fill))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(ui.available_width(), 44.0));
+        .corner_radius(CornerRadius::same(10))
+        .min_size(Vec2::new(ui.available_width(), 48.0));
     ui.add_enabled(enabled, btn)
 }
 
@@ -116,16 +116,17 @@ pub fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let btn = egui::Button::new(RichText::new(label).size(13.0).color(TEXT_PRIMARY))
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8));
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(0.0, 40.0));
     ui.add(btn)
 }
 
 pub fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(14.0).strong().color(ACCENT_ERR))
+    let btn = egui::Button::new(RichText::new(label).size(14.5).strong().color(ACCENT_ERR))
         .fill(Color32::from_rgb(31, 8, 8))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(115, 31, 31)))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(ui.available_width(), 44.0));
+        .corner_radius(CornerRadius::same(10))
+        .min_size(Vec2::new(ui.available_width(), 48.0));
     ui.add(btn)
 }
 
@@ -142,12 +143,13 @@ pub fn segment_button(
             TEXT_PRIMARY,
             TEXT_PRIMARY,
             BG_PURE_BLACK,
-            Color32::from_rgb(70, 70, 70),
+            Color32::from_rgb(65, 65, 65),
         )
     } else {
         (BG_SURFACE, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_MUTED)
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
+    let safe_w = width.max(44.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(safe_w, height), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let draw_fill = if !active && resp.hovered() {
@@ -162,25 +164,27 @@ pub fn segment_button(
             Stroke::new(1.0_f32, border),
             egui::StrokeKind::Inside,
         );
+        let clipped = p.with_clip_rect(rect.shrink(4.0));
         let font_main = egui::FontId::proportional(12.5);
         if let Some(sub) = sublabel {
-            let g1 = p.layout_no_wrap(label.to_owned(), font_main, fg);
-            let g2 = p.layout_no_wrap(sub.to_owned(), egui::FontId::proportional(10.0), sub_fg);
-            let total_h = g1.size().y + g2.size().y + 1.0;
+            let g1 = clipped.layout_no_wrap(label.to_owned(), font_main, fg);
+            let g2 = clipped.layout_no_wrap(sub.to_owned(), egui::FontId::proportional(10.0), sub_fg);
+            let gap = 1.0;
+            let total_h = g1.size().y + g2.size().y + gap;
             let y0 = rect.center().y - total_h / 2.0;
-            p.galley(
+            clipped.galley(
                 egui::pos2(rect.center().x - g1.size().x / 2.0, y0),
                 g1,
                 fg,
             );
-            p.galley(
+            clipped.galley(
                 egui::pos2(rect.center().x - g2.size().x / 2.0, y0 + 16.0),
                 g2,
                 sub_fg,
             );
         } else {
-            let g = p.layout_no_wrap(label.to_owned(), font_main, fg);
-            p.galley(
+            let g = clipped.layout_no_wrap(label.to_owned(), font_main, fg);
+            clipped.galley(
                 egui::pos2(
                     rect.center().x - g.size().x / 2.0,
                     rect.center().y - g.size().y / 2.0,

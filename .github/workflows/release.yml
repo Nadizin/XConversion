@@ -145,6 +145,18 @@ jobs:
       - name: Build pure Rust Android APK
         run: cargo apk build --release -p xconversion-android --lib
 
+      - name: Download bundled Android FFmpeg (arm64-v8a + armeabi-v7a)
+        run: |
+          FFMPEG_REF="864791ae478e5e32194722337286790829c0a689"
+          for ABI in arm64-v8a armeabi-v7a; do
+            mkdir -p "build/ffmpeg/lib/$ABI"
+            for FILE in libffmpeg.so libffprobe.so libffmpeg.zip.so; do
+              curl -fsSL "https://raw.githubusercontent.com/yausername/youtubedl-android/${FFMPEG_REF}/ffmpeg/src/main/jniLibs/${ABI}/${FILE}" \
+                -o "build/ffmpeg/lib/${ABI}/${FILE}"
+            done
+          done
+          ls -lh build/ffmpeg/lib/arm64-v8a build/ffmpeg/lib/armeabi-v7a
+
       - name: Build Android activity dex and sign APK
         run: |
           VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
@@ -166,6 +178,8 @@ jobs:
             zip -q -d app-unsigned.apk 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' || true
             cd dex
             zip -q ../app-unsigned.apk classes.dex
+            cd ../ffmpeg
+            zip -q -0 -r ../app-unsigned.apk lib
           )
           "$BUILD_TOOLS/zipalign" -f -p 4 build/app-unsigned.apk build/app-aligned.apk
           OUT_APK="artifacts/XConversion_${VER}_android-universal.apk"
@@ -175,6 +189,8 @@ jobs:
             --v4-signing-enabled false \
             --out "$OUT_APK" \
             build/app-aligned.apk
+          "$BUILD_TOOLS/aapt2" dump xmltree "$OUT_APK" --file AndroidManifest.xml | grep -i extractNativeLibs
+          unzip -l "$OUT_APK" | grep libffmpeg
           ls -lh artifacts/
 
       - uses: actions/upload-artifact@v4

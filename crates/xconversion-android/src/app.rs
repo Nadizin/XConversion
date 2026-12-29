@@ -13,6 +13,8 @@ use xconversion_core::{
     extra_pack_presets, AppConfig, AppPaths, ConversionEvent, ConversionJob, ConversionManager,
     ExtraPackId, ProgressMetrics,
 };
+#[cfg(not(target_os = "android"))]
+use xconversion_core::EngineManager;
 
 use crate::theme;
 
@@ -20,7 +22,14 @@ use crate::theme;
 enum MobileTab {
     Converter,
     Compactor,
-    Config,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+enum FfmpegState {
+    Preparing,
+    Ready { ffmpeg: PathBuf, ffprobe: PathBuf },
+    Unavailable(String),
 }
 
 #[derive(Debug, Clone)]
@@ -93,20 +102,20 @@ struct CmpItem {
 
 const MODES: [(CompressionPreset, &str, &str); 6] = [
     (CompressionPreset::Lossless, "Sem perda", "Zero perda"),
-    (CompressionPreset::VisuallyLossless, "Visual", "Alta fidel."),
+    (CompressionPreset::VisuallyLossless, "Visual intacto", "Alta fidelidade"),
     (CompressionPreset::Balanced, "Equilibrado", "Uso geral"),
     (CompressionPreset::HighCompression, "Alta", "Bem menor"),
-    (CompressionPreset::Extreme, "Agressivo", "Reducao max."),
-    (CompressionPreset::Custom, "Manual", "Parametros"),
+    (CompressionPreset::Extreme, "Agressivo", "Reducao maxima"),
+    (CompressionPreset::Custom, "Manual", "Por parametro"),
 ];
 
 const CATEGORIES: [(FileCategory, &str); 6] = [
+    (FileCategory::Video, "Video"),
     (FileCategory::Image, "Imagem"),
+    (FileCategory::Audio, "Audio"),
     (FileCategory::Pdf, "PDF"),
     (FileCategory::Document, "Docs"),
     (FileCategory::Archive, "Arquivos"),
-    (FileCategory::Video, "Video"),
-    (FileCategory::Audio, "Audio"),
 ];
 
 const SIZE_PRESETS: [(f64, &str); 5] = [
@@ -121,10 +130,14 @@ pub struct XConversionMobileApp {
     rt: tokio::runtime::Runtime,
     paths: AppPaths,
     config: AppConfig,
+    presets_dirty: bool,
     tab: MobileTab,
     picker_target: MobileTab,
     picker_waiting: bool,
     banner: Option<(String, Color32)>,
+
+    ffmpeg_state: FfmpegState,
+    ffmpeg_rx: mpsc::UnboundedReceiver<FfmpegState>,
 
     // Converter state
     conv_files: Vec<PathBuf>,
@@ -143,7 +156,8 @@ pub struct XConversionMobileApp {
     cmp_cancel: Option<BatchCancelHandle>,
     cmp_summary: Option<BatchSummary>,
     cmp_max_size_text: String,
-    cmp_advanced_open: bool,
+    cmp_video_adv_open: bool,
+    cmp_image_adv_open: bool,
     cmp_tx: mpsc::UnboundedSender<CmpSignal>,
     cmp_rx: mpsc::UnboundedReceiver<CmpSignal>,
 }
@@ -177,25 +191,62 @@ impl XConversionMobileApp {
         let default_preset = config
             .presets
             .iter()
-            .find(|p| p.enabled && p.category == "Image")
+            .find(|p| p.enabled && p.category == "Video")
+            .or_else(|| config.presets.iter().find(|p| p.enabled && p.category == "Image"))
             .or_else(|| config.presets.iter().find(|p| p.enabled))
             .map(|p| p.id.clone())
-            .unwrap_or_else(|| "to-png".into());
+            .unwrap_or_else(|| "to-mp4".into());
 
         let cmp_cfg = config_for_preset(CompressionPreset::Balanced);
         let cmp_max_size_text = format_mb(cmp_cfg.max_size_mb);
 
+        let (ffmpeg_tx, ffmpeg_rx) = mpsc::unbounded_channel();
         let (conv_tx, conv_rx) = mpsc::unbounded_channel();
         let (cmp_tx, cmp_rx) = mpsc::unbounded_channel();
+
+        // Initialize bundled FFmpeg in the background so UI opens immediately
+        let init_paths = paths.clone();
+        rt.spawn(async move {
+            #[cfg(target_os = "android")]
+            {
+                let _ = init_paths;
+                let res = tokio::task::spawn_blocking(crate::platform_android::setup_bundled_ffmpeg)
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Falha ao preparar FFmpeg: {e}")));
+                let state = match res {
+                    Ok((ffmpeg, ffprobe)) => FfmpegState::Ready { ffmpeg, ffprobe },
+                    Err(err) => FfmpegState::Unavailable(err),
+                };
+                let _ = ffmpeg_tx.send(state);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let mgr = EngineManager::new(init_paths);
+                let st = mgr.status(false).await;
+                let state = match (st.ffmpeg_path, st.ffprobe_path) {
+                    (Some(ffmpeg), Some(ffprobe)) => {
+                        xcompactor_core::set_custom_ffmpeg_path(Some(
+                            ffmpeg.to_string_lossy().into_owned(),
+                        ));
+                        FfmpegState::Ready { ffmpeg, ffprobe }
+                    }
+                    _ => FfmpegState::Unavailable("FFmpeg nao encontrado neste sistema.".into()),
+                };
+                let _ = ffmpeg_tx.send(state);
+            }
+        });
 
         Self {
             rt,
             paths,
             config,
+            presets_dirty: false,
             tab: MobileTab::Converter,
             picker_target: MobileTab::Converter,
             picker_waiting: false,
             banner: None,
+            ffmpeg_state: FfmpegState::Preparing,
+            ffmpeg_rx,
             conv_files: Vec::new(),
             conv_preset_id: default_preset,
             conv_jobs: Vec::new(),
@@ -204,13 +255,14 @@ impl XConversionMobileApp {
             conv_tx,
             conv_rx,
             cmp_cfg,
-            cmp_category: FileCategory::Image,
+            cmp_category: FileCategory::Video,
             cmp_queue: Vec::new(),
             cmp_running: false,
             cmp_cancel: None,
             cmp_summary: None,
             cmp_max_size_text,
-            cmp_advanced_open: false,
+            cmp_video_adv_open: false,
+            cmp_image_adv_open: false,
             cmp_tx,
             cmp_rx,
         }
@@ -245,7 +297,7 @@ impl XConversionMobileApp {
                             }
                         }
                     }
-                    MobileTab::Compactor | MobileTab::Config => {
+                    MobileTab::Compactor | MobileTab::Settings => {
                         self.add_cmp_paths(picked);
                     }
                 }
@@ -289,6 +341,10 @@ impl XConversionMobileApp {
     }
 
     fn poll_channels(&mut self) {
+        while let Ok(state) = self.ffmpeg_rx.try_recv() {
+            self.ffmpeg_state = state;
+        }
+
         while let Ok(sig) = self.conv_rx.try_recv() {
             match sig {
                 ConvSignal::Event(ev) => match ev {
@@ -363,7 +419,7 @@ impl XConversionMobileApp {
                         .filter(|j| matches!(j.phase, ConvPhase::Failed(_)))
                         .count();
                     self.banner = Some((
-                        format!("Conversao finalizada: {ok} ok, {err} erro(s)."),
+                        format!("Conversao concluida: {ok} ok, {err} erro(s)."),
                         if err == 0 {
                             theme::ACCENT_OK
                         } else {
@@ -407,7 +463,7 @@ impl XConversionMobileApp {
                             sum.total_saved_percent
                         )
                     } else {
-                        "sem reducao".into()
+                        "sem reducao liquida".into()
                     };
                     self.banner = Some((
                         format!(
@@ -447,17 +503,33 @@ impl XConversionMobileApp {
             })
             .collect();
 
-        if ConversionManager::needs_ffmpeg(&jobs) {
-            self.banner = Some((
-                "Este formato usa FFmpeg (video/audio). No Android, os motores nativos (imagem, PDF, dados e arquivos compactados) funcionam offline.".into(),
-                theme::ACCENT_WARN,
-            ));
-            return;
-        }
+        let (ff, fp) = if ConversionManager::needs_ffmpeg(&jobs) {
+            match &self.ffmpeg_state {
+                FfmpegState::Ready { ffmpeg, ffprobe } => {
+                    (Some(ffmpeg.clone()), Some(ffprobe.clone()))
+                }
+                FfmpegState::Preparing => {
+                    self.banner = Some((
+                        "Preparando motor de video/audio, aguarde alguns segundos...".into(),
+                        theme::ACCENT_WARN,
+                    ));
+                    return;
+                }
+                FfmpegState::Unavailable(err) => {
+                    self.banner = Some((
+                        format!("Motor de video/audio indisponivel: {err}"),
+                        theme::ACCENT_ERR,
+                    ));
+                    return;
+                }
+            }
+        } else {
+            (None, None)
+        };
 
         self.conv_jobs.clear();
         self.conv_running = true;
-        self.banner = Some(("Convertendo arquivos...".into(), theme::TEXT_PRIMARY));
+        self.banner = None;
         self.conv_cancel = Arc::new(AtomicBool::new(false));
 
         let cancel = Arc::clone(&self.conv_cancel);
@@ -465,7 +537,7 @@ impl XConversionMobileApp {
         let tx = self.conv_tx.clone();
 
         self.rt.spawn(async move {
-            let mgr = ConversionManager::new(None, None, None, cfg);
+            let mgr = ConversionManager::new(ff, fp, None, cfg);
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
             let tx_ev = tx.clone();
             let fwd = tokio::spawn(async move {
@@ -488,16 +560,32 @@ impl XConversionMobileApp {
             .iter()
             .any(|i| matches!(i.category, FileCategory::Video | FileCategory::Audio));
         if has_media {
-            self.banner = Some((
-                "Nota: video/audio precisa de FFmpeg; imagens, PDF, docs e arquivos funcionam 100% nativo no Android.".into(),
-                theme::ACCENT_WARN,
-            ));
-        } else {
-            self.banner = Some(("Compactando arquivos...".into(), theme::TEXT_PRIMARY));
+            match &self.ffmpeg_state {
+                FfmpegState::Preparing => {
+                    self.banner = Some((
+                        "Preparando motor de video/audio, aguarde alguns segundos...".into(),
+                        theme::ACCENT_WARN,
+                    ));
+                    return;
+                }
+                FfmpegState::Unavailable(err) => {
+                    self.banner = Some((
+                        format!("Motor de video/audio indisponivel: {err}"),
+                        theme::ACCENT_ERR,
+                    ));
+                    return;
+                }
+                FfmpegState::Ready { ffmpeg, .. } => {
+                    xcompactor_core::set_custom_ffmpeg_path(Some(
+                        ffmpeg.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
         }
 
         self.cmp_running = true;
         self.cmp_summary = None;
+        self.banner = None;
         for item in &mut self.cmp_queue {
             item.status = JobStatus::Queued;
             item.percent = 0.0;
@@ -530,21 +618,19 @@ impl XConversionMobileApp {
     }
 
     fn view_header(&self, ui: &mut egui::Ui) {
+        let (ff_label, ff_color) = match &self.ffmpeg_state {
+            FfmpegState::Ready { .. } => ("FFmpeg", theme::ACCENT_OK),
+            FfmpegState::Preparing => ("Iniciando...", theme::TEXT_MUTED),
+            FfmpegState::Unavailable(_) => ("Sem FFmpeg", theme::ACCENT_WARN),
+        };
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(
-                    RichText::new("XCONVERSION")
-                        .size(18.0)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Conversor & Compactador • AMOLED")
-                        .size(11.0)
-                        .color(theme::TEXT_MUTED),
-                );
-            });
+            ui.label(
+                RichText::new("XConversion")
+                    .size(17.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            theme::pill(ui, ff_label, ff_color, ff_color);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::ghost_button(ui, "Downloads").clicked() {
                     open_downloads_dir();
@@ -553,27 +639,89 @@ impl XConversionMobileApp {
         });
     }
 
-    fn view_bottom_nav(&mut self, ui: &mut egui::Ui, bottom_inset: f32) {
+    fn view_bottom_dock_and_nav(&mut self, ui: &mut egui::Ui, in_left: f32, in_right: f32, in_bottom: f32) {
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
+            .fill(theme::BG_PURE_BLACK)
             .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
             .inner_margin(Margin {
-                left: 10,
-                right: 10,
+                left: (12.0 + in_left).round() as i8,
+                right: (12.0 + in_right).round() as i8,
                 top: 8,
-                bottom: (8.0 + bottom_inset).round() as i8,
+                bottom: (8.0 + in_bottom).round() as i8,
             })
             .show(ui, |ui| {
+                // Fixed primary action button within thumb reach
+                match self.tab {
+                    MobileTab::Converter => {
+                        if self.conv_running {
+                            if theme::danger_button(ui, "Cancelar conversao").clicked() {
+                                self.conv_cancel.store(true, Ordering::Relaxed);
+                            }
+                        } else if theme::primary_button(
+                            ui,
+                            &format!("Converter ({})", self.conv_files.len()),
+                            !self.conv_files.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.start_conversion();
+                        }
+                        ui.add_space(6.0);
+                    }
+                    MobileTab::Compactor => {
+                        if self.cmp_running {
+                            if theme::danger_button(ui, "Cancelar compactacao").clicked() {
+                                if let Some(h) = &self.cmp_cancel {
+                                    h.cancel_all();
+                                }
+                            }
+                        } else if theme::primary_button(
+                            ui,
+                            &format!("Compactar ({})", self.cmp_queue.len()),
+                            !self.cmp_queue.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.start_compaction();
+                        }
+                        ui.add_space(6.0);
+                    }
+                    MobileTab::Settings => {
+                        if self.presets_dirty {
+                            if theme::primary_button(ui, "Salvar presets", true).clicked() {
+                                let res = self.config.save(&self.paths);
+                                match res {
+                                    Ok(()) => {
+                                        self.presets_dirty = false;
+                                        self.banner = Some((
+                                            "Presets salvos.".into(),
+                                            theme::ACCENT_OK,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.banner = Some((
+                                            format!("Erro ao salvar presets: {e}"),
+                                            theme::ACCENT_ERR,
+                                        ));
+                                    }
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+                }
+
+                // 3-tab bottom navigation bar (48dp touch targets)
                 ui.horizontal(|ui| {
                     let gap = 8.0;
-                    let w = ((ui.available_width() - gap * 2.0) / 3.0).max(60.0);
+                    let w = ((ui.available_width() - gap * 2.0) / 3.0).max(56.0);
                     ui.spacing_mut().item_spacing.x = gap;
                     for (tab, label) in [
                         (MobileTab::Converter, "Converter"),
                         (MobileTab::Compactor, "Compactor"),
-                        (MobileTab::Config, "Config"),
+                        (MobileTab::Settings, "Ajustes"),
                     ] {
-                        if theme::segment_button(ui, label, None, self.tab == tab, w, 44.0)
+                        if theme::segment_button(ui, label, None, self.tab == tab, w, 48.0)
                             .clicked()
                         {
                             self.tab = tab;
@@ -583,17 +731,54 @@ impl XConversionMobileApp {
             });
     }
 
-    fn view_converter(&mut self, ui: &mut egui::Ui) {
+    fn view_converter(&mut self, ui: &mut egui::Ui, content_w: f32) {
+        let inner_w = (content_w - 24.0).max(180.0);
+
+        // File picker row
         ui.horizontal(|ui| {
-            let gap = 8.0;
-            let w_pick = (ui.available_width() - gap) * 0.65;
-            let w_clear = (ui.available_width() - gap) * 0.35;
-            if ui
+            let has_items = !self.conv_files.is_empty() || !self.conv_jobs.is_empty();
+            if has_items {
+                let gap = 8.0;
+                let w_pick = (content_w - gap) * 0.68;
+                let w_clear = (content_w - gap) * 0.32;
+                if ui
+                    .add_sized(
+                        Vec2::new(w_pick, 48.0),
+                        egui::Button::new(
+                            RichText::new("+ Selecionar arquivos")
+                                .size(13.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_SURFACE)
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_STRONG)),
+                    )
+                    .clicked()
+                {
+                    self.request_pick_files(MobileTab::Converter);
+                }
+                if ui
+                    .add_enabled(
+                        !self.conv_running,
+                        egui::Button::new(
+                            RichText::new("Limpar")
+                                .size(13.0)
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .fill(theme::BG_SURFACE)
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .min_size(Vec2::new(w_clear.max(64.0), 48.0)),
+                    )
+                    .clicked()
+                {
+                    self.conv_files.clear();
+                    self.conv_jobs.clear();
+                }
+            } else if ui
                 .add_sized(
-                    Vec2::new(w_pick, 42.0),
+                    Vec2::new(content_w, 48.0),
                     egui::Button::new(
-                        RichText::new("+ Arquivos")
-                            .size(13.5)
+                        RichText::new("+ Selecionar arquivos")
+                            .size(14.0)
                             .color(theme::TEXT_PRIMARY),
                     )
                     .fill(theme::BG_SURFACE)
@@ -603,30 +788,16 @@ impl XConversionMobileApp {
             {
                 self.request_pick_files(MobileTab::Converter);
             }
-            if ui
-                .add_enabled(
-                    !self.conv_running && (!self.conv_files.is_empty() || !self.conv_jobs.is_empty()),
-                    egui::Button::new(
-                        RichText::new("Limpar")
-                            .size(13.0)
-                            .color(theme::TEXT_MUTED),
-                    )
-                    .fill(theme::BG_SURFACE)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .min_size(Vec2::new(w_clear.max(60.0), 42.0)),
-                )
-                .clicked()
-            {
-                self.conv_files.clear();
-                self.conv_jobs.clear();
-            }
         });
 
-        // Preset selector card
-        theme::card_frame().show(ui, |ui| {
+        // Format selector surface
+        theme::surface_frame().show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+
             ui.label(
-                RichText::new("FORMATO DE SAIDA")
-                    .size(10.5)
+                RichText::new("Formato de saida")
+                    .size(12.0)
                     .color(theme::TEXT_MUTED),
             );
             let current_label = self
@@ -659,7 +830,7 @@ impl XConversionMobileApp {
 
             egui::ComboBox::from_id_salt("mobile_conv_preset")
                 .selected_text(RichText::new(current_label).size(14.0))
-                .width(ui.available_width())
+                .width(inner_w)
                 .show_ui(ui, |ui| {
                     for (id, label, compat) in enabled {
                         let text = if compat {
@@ -667,10 +838,7 @@ impl XConversionMobileApp {
                         } else {
                             format!("{label} (outro tipo)")
                         };
-                        if ui
-                            .selectable_value(&mut self.conv_preset_id, id, text)
-                            .changed()
-                        {}
+                        ui.selectable_value(&mut self.conv_preset_id, id, text);
                     }
                 });
 
@@ -680,65 +848,56 @@ impl XConversionMobileApp {
                 .iter_mut()
                 .find(|p| p.id == self.conv_preset_id)
             {
-                if p.category == "Image" {
+                if p.category == "Image" || p.category == "Video" {
                     ui.add_space(4.0);
+                    ui.spacing_mut().slider_width = (inner_w - 8.0).max(140.0);
                     if p.output_format.supports_quality_slider() {
-                        ui.label(
-                            RichText::new(format!("Qualidade: {}%", p.quality_percent))
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Qualidade").size(12.0).color(theme::TEXT_MUTED));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}%", p.quality_percent))
+                                        .size(12.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                            });
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut p.quality_percent, 10..=100).show_value(false),
                         );
-                        ui.add(egui::Slider::new(&mut p.quality_percent, 10..=100).show_value(false));
                     }
-                    ui.label(
-                        RichText::new(format!("Escala: {}%", p.scale_percent))
-                            .size(12.0)
-                            .color(theme::TEXT_MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Escala").size(12.0).color(theme::TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}%", p.scale_percent))
+                                    .size(12.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                    });
                     ui.add(egui::Slider::new(&mut p.scale_percent, 10..=100).show_value(false));
-                } else if p.category == "Video" || p.category == "Audio" {
-                    ui.label(
-                        RichText::new("Requer FFmpeg (no Android, use Imagem, PDF, Dados ou Arquivos offline).")
-                            .size(11.0)
-                            .color(theme::ACCENT_WARN),
-                    );
                 }
             }
         });
 
-        // Main action button
-        if self.conv_running {
-            if theme::danger_button(ui, "Cancelar conversao").clicked() {
-                self.conv_cancel.store(true, Ordering::Relaxed);
-            }
-        } else if theme::primary_button(
-            ui,
-            &format!("Converter ({})", self.conv_files.len()),
-            !self.conv_files.is_empty(),
-        )
-        .clicked()
-        {
-            self.start_conversion();
-        }
-
-        // Queue / Job cards
+        // Queue / Jobs
         if self.conv_jobs.is_empty() {
             if self.conv_files.is_empty() {
-                theme::card_frame().show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(16.0);
-                        ui.label(
-                            RichText::new("Nenhum arquivo selecionado")
-                                .size(14.0)
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new("Toque em + Arquivos para converter imagens, PDF, JSON/YAML/TOML/CSV ou ZIP/7Z.")
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(16.0);
-                    });
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Nenhum arquivo na fila")
+                            .size(14.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Converta videos, audios, imagens, PDFs, dados ou arquivos compactados direto no celular.",
+                        )
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                    );
                 });
             } else {
                 let mut remove_idx: Option<usize> = None;
@@ -748,10 +907,13 @@ impl XConversionMobileApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("arquivo");
                     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                    theme::card_frame().show(ui, |ui| {
+                    theme::surface_frame().show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(name).size(13.0));
+                                ui.set_max_width((inner_w - 52.0).max(120.0));
+                                ui.add(egui::Label::new(RichText::new(name).size(13.0)).truncate());
                                 ui.label(
                                     RichText::new(format_bytes(size))
                                         .size(11.0)
@@ -761,7 +923,7 @@ impl XConversionMobileApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if theme::ghost_button(ui, "×").clicked() {
+                                    if theme::ghost_button(ui, "Remover").clicked() {
                                         remove_idx = Some(idx);
                                     }
                                 },
@@ -786,12 +948,17 @@ impl XConversionMobileApp {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("saida");
-                theme::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new(in_name).size(13.0).strong());
-                    ui.label(
-                        RichText::new(format!("-> {out_name} ({})", job.preset_name))
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                theme::surface_frame().show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.add(egui::Label::new(RichText::new(in_name).size(13.0).strong()).truncate());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("-> {out_name} ({})", job.preset_name))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .truncate(),
                     );
                     match &job.phase {
                         ConvPhase::Queued => {
@@ -821,7 +988,7 @@ impl XConversionMobileApp {
                         } => {
                             let info = if *output_count > 1 {
                                 format!(
-                                    "Concluido em {:.2}s • {} paginas • {} -> {}",
+                                    "Pronto em {:.2}s • {} paginas • {} -> {}",
                                     elapsed_secs,
                                     output_count,
                                     format_bytes(*input_size),
@@ -829,7 +996,7 @@ impl XConversionMobileApp {
                                 )
                             } else {
                                 format!(
-                                    "Concluido em {:.2}s • {} -> {}",
+                                    "Pronto em {:.2}s • {} -> {}",
                                     elapsed_secs,
                                     format_bytes(*input_size),
                                     format_bytes(*output_size)
@@ -871,17 +1038,53 @@ impl XConversionMobileApp {
         }
     }
 
-    fn view_compactor(&mut self, ui: &mut egui::Ui) {
+    fn view_compactor(&mut self, ui: &mut egui::Ui, content_w: f32) {
+        let inner_w = (content_w - 24.0).max(180.0);
+
+        // File picker row
         ui.horizontal(|ui| {
-            let gap = 8.0;
-            let w_pick = (ui.available_width() - gap) * 0.65;
-            let w_clear = (ui.available_width() - gap) * 0.35;
-            if ui
+            if !self.cmp_queue.is_empty() {
+                let gap = 8.0;
+                let w_pick = (content_w - gap) * 0.68;
+                let w_clear = (content_w - gap) * 0.32;
+                if ui
+                    .add_sized(
+                        Vec2::new(w_pick, 48.0),
+                        egui::Button::new(
+                            RichText::new("+ Selecionar arquivos")
+                                .size(13.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_SURFACE)
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_STRONG)),
+                    )
+                    .clicked()
+                {
+                    self.request_pick_files(MobileTab::Compactor);
+                }
+                if ui
+                    .add_enabled(
+                        !self.cmp_running,
+                        egui::Button::new(
+                            RichText::new("Limpar")
+                                .size(13.0)
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .fill(theme::BG_SURFACE)
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .min_size(Vec2::new(w_clear.max(64.0), 48.0)),
+                    )
+                    .clicked()
+                {
+                    self.cmp_queue.clear();
+                    self.cmp_summary = None;
+                }
+            } else if ui
                 .add_sized(
-                    Vec2::new(w_pick, 42.0),
+                    Vec2::new(content_w, 48.0),
                     egui::Button::new(
-                        RichText::new("+ Arquivos")
-                            .size(13.5)
+                        RichText::new("+ Selecionar arquivos")
+                            .size(14.0)
                             .color(theme::TEXT_PRIMARY),
                     )
                     .fill(theme::BG_SURFACE)
@@ -891,183 +1094,16 @@ impl XConversionMobileApp {
             {
                 self.request_pick_files(MobileTab::Compactor);
             }
-            if ui
-                .add_enabled(
-                    !self.cmp_running && !self.cmp_queue.is_empty(),
-                    egui::Button::new(
-                        RichText::new("Limpar")
-                            .size(13.0)
-                            .color(theme::TEXT_MUTED),
-                    )
-                    .fill(theme::BG_SURFACE)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .min_size(Vec2::new(w_clear.max(60.0), 42.0)),
-                )
-                .clicked()
-            {
-                self.cmp_queue.clear();
-                self.cmp_summary = None;
-            }
         });
 
-        // Modes 3x2
-        theme::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("MODO").size(10.5).color(theme::TEXT_MUTED));
-            let gap = 6.0;
-            let w = ((ui.available_width() - gap * 2.0) / 3.0).max(70.0);
-            for chunk in MODES.chunks(3) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (preset, title, sub) in chunk {
-                        let active = self.cmp_cfg.preset == *preset;
-                        if theme::segment_button(ui, title, Some(sub), active, w, 46.0).clicked() {
-                            if *preset == CompressionPreset::Custom {
-                                self.cmp_cfg.preset = CompressionPreset::Custom;
-                            } else {
-                                let keep_smaller = self.cmp_cfg.keep_smaller_only;
-                                let keep_suffix = self.cmp_cfg.output_suffix.clone();
-                                let mut next = config_for_preset(*preset);
-                                next.keep_smaller_only = keep_smaller;
-                                next.output_suffix = keep_suffix;
-                                self.cmp_cfg = next;
-                                self.cmp_max_size_text = format_mb(self.cmp_cfg.max_size_mb);
-                            }
-                        }
-                    }
-                });
-            }
-
-            ui.separator();
-            ui.label(RichText::new("CATEGORIA").size(10.5).color(theme::TEXT_MUTED));
-            for chunk in CATEGORIES.chunks(3) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (cat, label) in chunk {
-                        let active = self.cmp_category == *cat;
-                        if theme::segment_button(ui, label, None, active, w, 38.0).clicked() {
-                            self.cmp_category = *cat;
-                        }
-                    }
-                });
-            }
-
-            ui.add_space(4.0);
-            theme::subcard_frame(self.cmp_cfg.size_limit_enabled).show(ui, |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.cmp_cfg.size_limit_enabled,
-                        RichText::new("Limite maximo de tamanho")
-                            .size(12.5)
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .changed()
-                {
-                    self.cmp_cfg.preset = CompressionPreset::Custom;
-                }
-                ui.label(
-                    RichText::new("Reencoda automaticamente para caber no limite em MB.")
-                        .size(11.0)
-                        .color(theme::TEXT_MUTED),
-                );
-                if self.cmp_cfg.size_limit_enabled {
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.cmp_max_size_text)
-                                .desired_width(100.0),
-                        );
-                        if resp.changed() {
-                            if let Ok(v) =
-                                self.cmp_max_size_text.trim().replace(',', ".").parse::<f64>()
-                            {
-                                if v.is_finite() && v > 0.05 {
-                                    self.cmp_cfg.max_size_mb = (v * 10.0).round() / 10.0;
-                                    self.cmp_cfg.preset = CompressionPreset::Custom;
-                                }
-                            }
-                        }
-                        ui.label(RichText::new("MB").color(theme::TEXT_MUTED));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for (mb, label) in SIZE_PRESETS {
-                            let active = (self.cmp_cfg.max_size_mb - mb).abs() < 0.005;
-                            if theme::segment_button(ui, label, None, active, 58.0, 32.0).clicked()
-                            {
-                                self.cmp_cfg.max_size_mb = mb;
-                                self.cmp_max_size_text = format_mb(mb);
-                                self.cmp_cfg.preset = CompressionPreset::Custom;
-                            }
-                        }
-                    });
-                }
-            });
-
-            ui.add_space(4.0);
-            self.view_cmp_category_controls(ui);
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Limite").size(11.0).color(theme::TEXT_MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let lim = if self.cmp_cfg.size_limit_enabled {
-                        format!("<= {} MB", format_mb(self.cmp_cfg.max_size_mb))
-                    } else {
-                        "Sem limite".into()
-                    };
-                    ui.label(RichText::new(lim).size(11.0).color(theme::TEXT_PRIMARY));
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Protecao").size(11.0).color(theme::TEXT_MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let guard = if self.cmp_cfg.keep_smaller_only {
-                        "mantem menor"
-                    } else {
-                        "sempre salvar"
-                    };
-                    ui.label(RichText::new(guard).size(11.0).color(theme::TEXT_PRIMARY));
-                });
-            });
-        });
-
-        if self.cmp_running {
-            if theme::danger_button(ui, "Cancelar compactacao").clicked() {
-                if let Some(h) = &self.cmp_cancel {
-                    h.cancel_all();
-                }
-            }
-        } else if theme::primary_button(
-            ui,
-            &format!("Compactar ({})", self.cmp_queue.len()),
-            !self.cmp_queue.is_empty(),
-        )
-        .clicked()
-        {
-            self.start_compaction();
-        }
-
-        // Queue
-        if self.cmp_queue.is_empty() {
-            theme::card_frame().show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Fila vazia")
-                            .size(14.0)
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new("Adicione imagens, PDFs, docs ou arquivos para compactar.")
-                            .size(12.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add_space(12.0);
-                });
-            });
-        } else {
+        // Show queue first when files are added so feedback is immediate
+        if !self.cmp_queue.is_empty() {
             let mut remove_id: Option<String> = None;
             let mut send_to_conv: Option<PathBuf> = None;
             for item in &self.cmp_queue {
-                theme::card_frame().show(ui, |ui| {
+                theme::surface_frame().show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
                     ui.horizontal(|ui| {
                         theme::pill(
                             ui,
@@ -1075,11 +1111,15 @@ impl XConversionMobileApp {
                             theme::BORDER_SUBTLE,
                             theme::TEXT_MUTED,
                         );
-                        ui.label(RichText::new(&item.name).size(12.5).strong());
+                        ui.add(
+                            egui::Label::new(RichText::new(&item.name).size(12.5).strong())
+                                .truncate(),
+                        );
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                if !self.cmp_running && theme::ghost_button(ui, "×").clicked() {
+                                if !self.cmp_running && theme::ghost_button(ui, "Remover").clicked()
+                                {
                                     remove_id = Some(item.id.clone());
                                 }
                             },
@@ -1155,15 +1195,418 @@ impl XConversionMobileApp {
                 self.tab = MobileTab::Converter;
             }
         }
+
+        // Compactor config card (single clean surface, zero nested boxes)
+        theme::surface_frame().show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().slider_width = (inner_w - 8.0).max(140.0);
+
+            ui.label(RichText::new("Modo").size(12.0).color(theme::TEXT_MUTED));
+            let mode_cols: usize = if inner_w < 380.0 { 2 } else { 3 };
+            let gap = 6.0;
+            let mode_w = ((inner_w - gap * (mode_cols as f32 - 1.0)) / mode_cols as f32).max(68.0);
+            for chunk in MODES.chunks(mode_cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (preset, title, sub) in chunk {
+                        let active = self.cmp_cfg.preset == *preset;
+                        if theme::segment_button(ui, title, Some(sub), active, mode_w, 48.0)
+                            .clicked()
+                        {
+                            if *preset == CompressionPreset::Custom {
+                                self.cmp_cfg.preset = CompressionPreset::Custom;
+                            } else {
+                                let keep_smaller = self.cmp_cfg.keep_smaller_only;
+                                let keep_suffix = self.cmp_cfg.output_suffix.clone();
+                                let mut next = config_for_preset(*preset);
+                                next.keep_smaller_only = keep_smaller;
+                                next.output_suffix = keep_suffix;
+                                self.cmp_cfg = next;
+                                self.cmp_max_size_text = format_mb(self.cmp_cfg.max_size_mb);
+                            }
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            theme::divider(ui);
+            ui.add_space(4.0);
+
+            ui.label(
+                RichText::new("Categoria")
+                    .size(12.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            let cat_w = ((inner_w - gap * 2.0) / 3.0).max(60.0);
+            for chunk in CATEGORIES.chunks(3) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (cat, label) in chunk {
+                        let active = self.cmp_category == *cat;
+                        if theme::segment_button(ui, label, None, active, cat_w, 44.0).clicked() {
+                            self.cmp_category = *cat;
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            theme::divider(ui);
+            ui.add_space(4.0);
+
+            // Max size limit (flat, no nested box)
+            if ui
+                .checkbox(
+                    &mut self.cmp_cfg.size_limit_enabled,
+                    RichText::new("Limite maximo de tamanho")
+                        .size(13.0)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .changed()
+            {
+                self.cmp_cfg.preset = CompressionPreset::Custom;
+            }
+            ui.label(
+                RichText::new("Reencoda automaticamente para caber no limite em MB.")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            if self.cmp_cfg.size_limit_enabled {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.cmp_max_size_text)
+                            .desired_width((inner_w - 50.0).clamp(80.0, 140.0)),
+                    );
+                    if resp.changed() {
+                        if let Ok(v) =
+                            self.cmp_max_size_text.trim().replace(',', ".").parse::<f64>()
+                        {
+                            if v.is_finite() && v > 0.05 {
+                                self.cmp_cfg.max_size_mb = (v * 10.0).round() / 10.0;
+                                self.cmp_cfg.preset = CompressionPreset::Custom;
+                            }
+                        }
+                    }
+                    ui.label(RichText::new("MB").color(theme::TEXT_MUTED));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (mb, label) in SIZE_PRESETS {
+                        let active = (self.cmp_cfg.max_size_mb - mb).abs() < 0.005;
+                        if theme::segment_button(ui, label, None, active, 62.0, 38.0).clicked() {
+                            self.cmp_cfg.max_size_mb = mb;
+                            self.cmp_max_size_text = format_mb(mb);
+                            self.cmp_cfg.preset = CompressionPreset::Custom;
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            theme::divider(ui);
+            ui.add_space(4.0);
+
+            self.view_cmp_category_controls(ui, inner_w);
+
+            ui.add_space(4.0);
+            theme::divider(ui);
+            ui.add_space(2.0);
+
+            // Compact 3-line summary
+            let summary_out = match self.cmp_category {
+                FileCategory::Video => {
+                    format!("{:?} / {:?}", self.cmp_cfg.video.container, self.cmp_cfg.video.codec)
+                }
+                FileCategory::Image => {
+                    if self.cmp_cfg.image.lossless {
+                        format!("{:?} (lossless)", self.cmp_cfg.image.format)
+                    } else {
+                        format!(
+                            "{:?} ({}%)",
+                            self.cmp_cfg.image.format, self.cmp_cfg.image.quality
+                        )
+                    }
+                }
+                FileCategory::Audio => {
+                    format!(
+                        "{:?} {}k",
+                        self.cmp_cfg.audio.format, self.cmp_cfg.audio.bitrate_kbps
+                    )
+                }
+                FileCategory::Pdf => {
+                    format!("{:?} ({}%)", self.cmp_cfg.pdf.mode, self.cmp_cfg.pdf.image_quality)
+                }
+                FileCategory::Document => format!("{}%", self.cmp_cfg.document.image_quality),
+                FileCategory::Archive | FileCategory::Other => {
+                    format!(
+                        ".{} (L{})",
+                        self.cmp_cfg.archive.format.extension(),
+                        self.cmp_cfg.archive.level
+                    )
+                }
+            };
+            summary_row(ui, "Saida", &summary_out);
+            let limit_text = if self.cmp_cfg.size_limit_enabled {
+                format!("<= {} MB", format_mb(self.cmp_cfg.max_size_mb))
+            } else {
+                "Sem limite".to_string()
+            };
+            summary_row(ui, "Limite", &limit_text);
+            summary_row(
+                ui,
+                "Protecao",
+                if self.cmp_cfg.keep_smaller_only {
+                    "mantem menor"
+                } else {
+                    "sempre salvar"
+                },
+            );
+        });
     }
 
-    fn view_cmp_category_controls(&mut self, ui: &mut egui::Ui) {
+    fn view_cmp_category_controls(&mut self, ui: &mut egui::Ui, inner_w: f32) {
         let mut changed = false;
         match self.cmp_category {
+            FileCategory::Video => {
+                ui.label(RichText::new("Formato").size(11.5).color(theme::TEXT_MUTED));
+                egui::ComboBox::from_id_salt("cmp_vid_container")
+                    .selected_text(format!("{:?}", self.cmp_cfg.video.container))
+                    .width(inner_w)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (VideoContainer::Same, "Mesmo"),
+                            (VideoContainer::Mp4, "MP4"),
+                            (VideoContainer::Mkv, "MKV"),
+                            (VideoContainer::Webm, "WebM"),
+                            (VideoContainer::Mov, "MOV"),
+                            (VideoContainer::Gif, "GIF"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.cmp_cfg.video.container, val, label)
+                                .changed();
+                        }
+                    });
+
+                ui.label(RichText::new("Codec").size(11.5).color(theme::TEXT_MUTED));
+                egui::ComboBox::from_id_salt("cmp_vid_codec")
+                    .selected_text(format!("{:?}", self.cmp_cfg.video.codec))
+                    .width(inner_w)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (VideoCodec::Auto, "Auto (H.264)"),
+                            (VideoCodec::H264, "H.264 (AVC)"),
+                            (VideoCodec::H265, "H.265 (HEVC)"),
+                            (VideoCodec::Vp9, "VP9"),
+                            (VideoCodec::Copy, "Copiar (Remux)"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.cmp_cfg.video.codec, val, label)
+                                .changed();
+                        }
+                    });
+
+                ui.label(
+                    RichText::new("Resolucao")
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                egui::ComboBox::from_id_salt("cmp_vid_res")
+                    .selected_text(format!("{:?}", self.cmp_cfg.video.resolution))
+                    .width(inner_w)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (VideoResolution::Original, "Original"),
+                            (VideoResolution::P1080, "1080p"),
+                            (VideoResolution::P720, "720p"),
+                            (VideoResolution::P480, "480p"),
+                            (VideoResolution::P360, "360p"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.cmp_cfg.video.resolution, val, label)
+                                .changed();
+                        }
+                    });
+
+                if self.cmp_cfg.video.rate_mode == VideoRateMode::Crf
+                    && self.cmp_cfg.video.codec != VideoCodec::Copy
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("CRF").size(12.0).color(theme::TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} (0 melhor / 51 menor)",
+                                    self.cmp_cfg.video.crf
+                                ))
+                                .size(11.5)
+                                .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                    });
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.cmp_cfg.video.crf, 0..=51)
+                                .show_value(false),
+                        )
+                        .changed();
+                }
+
+                let adv_label = if self.cmp_video_adv_open {
+                    "Controles avancados ▴"
+                } else {
+                    "Controles avancados ▾"
+                };
+                if theme::ghost_button(ui, adv_label).clicked() {
+                    self.cmp_video_adv_open = !self.cmp_video_adv_open;
+                }
+                if self.cmp_video_adv_open {
+                    ui.label(
+                        RichText::new("Velocidade")
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    egui::ComboBox::from_id_salt("cmp_vid_spd")
+                        .selected_text(format!("{:?}", self.cmp_cfg.video.speed_preset))
+                        .width(inner_w)
+                        .show_ui(ui, |ui| {
+                            for (val, label) in [
+                                (VideoSpeedPreset::Ultrafast, "ultrafast"),
+                                (VideoSpeedPreset::Veryfast, "veryfast"),
+                                (VideoSpeedPreset::Fast, "fast"),
+                                (VideoSpeedPreset::Medium, "medium"),
+                                (VideoSpeedPreset::Slow, "slow"),
+                            ] {
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut self.cmp_cfg.video.speed_preset,
+                                        val,
+                                        label,
+                                    )
+                                    .changed();
+                            }
+                        });
+
+                    ui.label(RichText::new("FPS").size(11.5).color(theme::TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("cmp_vid_fps")
+                        .selected_text(format!("{:?}", self.cmp_cfg.video.fps))
+                        .width(inner_w)
+                        .show_ui(ui, |ui| {
+                            for (val, label) in [
+                                (VideoFps::Original, "Original"),
+                                (VideoFps::Fps60, "60 fps"),
+                                (VideoFps::Fps30, "30 fps"),
+                                (VideoFps::Fps24, "24 fps"),
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut self.cmp_cfg.video.fps, val, label)
+                                    .changed();
+                            }
+                        });
+
+                    ui.label(
+                        RichText::new("Audio do video")
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    egui::ComboBox::from_id_salt("cmp_vid_audio")
+                        .selected_text(format!("{:?}", self.cmp_cfg.video.audio_codec))
+                        .width(inner_w)
+                        .show_ui(ui, |ui| {
+                            for (val, label) in [
+                                (VideoAudioCodec::Copy, "Copiar"),
+                                (VideoAudioCodec::Aac, "AAC"),
+                                (VideoAudioCodec::Opus, "Opus"),
+                                (VideoAudioCodec::Mp3, "MP3"),
+                                (VideoAudioCodec::None, "Sem audio"),
+                            ] {
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut self.cmp_cfg.video.audio_codec,
+                                        val,
+                                        label,
+                                    )
+                                    .changed();
+                            }
+                        });
+
+                    changed |= ui
+                        .checkbox(&mut self.cmp_cfg.video.faststart, "Faststart (web MP4)")
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.cmp_cfg.video.strip_metadata,
+                            "Remover metadados",
+                        )
+                        .changed();
+                }
+            }
+            FileCategory::Audio => {
+                ui.label(RichText::new("Formato").size(11.5).color(theme::TEXT_MUTED));
+                egui::ComboBox::from_id_salt("cmp_aud_fmt")
+                    .selected_text(format!("{:?}", self.cmp_cfg.audio.format))
+                    .width(inner_w)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (AudioOutputFormat::Same, "Mesmo"),
+                            (AudioOutputFormat::Opus, "Opus"),
+                            (AudioOutputFormat::Mp3, "MP3"),
+                            (AudioOutputFormat::Aac, "AAC (M4A)"),
+                            (AudioOutputFormat::Flac, "FLAC"),
+                            (AudioOutputFormat::Ogg, "OGG"),
+                            (AudioOutputFormat::Wav, "WAV"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.cmp_cfg.audio.format, val, label)
+                                .changed();
+                        }
+                    });
+
+                ui.label(RichText::new("Bitrate").size(11.5).color(theme::TEXT_MUTED));
+                egui::ComboBox::from_id_salt("cmp_aud_br")
+                    .selected_text(format!("{} kbps", self.cmp_cfg.audio.bitrate_kbps))
+                    .width(inner_w)
+                    .show_ui(ui, |ui| {
+                        for br in [64u32, 96, 128, 160, 192, 256, 320] {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.cmp_cfg.audio.bitrate_kbps,
+                                    br,
+                                    format!("{br} kbps"),
+                                )
+                                .changed();
+                        }
+                    });
+
+                ui.label(RichText::new("Canais").size(11.5).color(theme::TEXT_MUTED));
+                egui::ComboBox::from_id_salt("cmp_aud_ch")
+                    .selected_text(format!("{:?}", self.cmp_cfg.audio.channels))
+                    .width(inner_w)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            (AudioChannels::Original, "Original"),
+                            (AudioChannels::Mono, "Mono"),
+                            (AudioChannels::Stereo, "Stereo"),
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut self.cmp_cfg.audio.channels, val, label)
+                                .changed();
+                        }
+                    });
+
+                changed |= ui
+                    .checkbox(
+                        &mut self.cmp_cfg.audio.strip_metadata,
+                        "Remover metadados",
+                    )
+                    .changed();
+            }
             FileCategory::Image => {
+                ui.label(RichText::new("Formato").size(11.5).color(theme::TEXT_MUTED));
                 egui::ComboBox::from_id_salt("cmp_img_fmt")
-                    .selected_text(format!("Formato: {:?}", self.cmp_cfg.image.format))
-                    .width(ui.available_width())
+                    .selected_text(format!("{:?}", self.cmp_cfg.image.format))
+                    .width(inner_w)
                     .show_ui(ui, |ui| {
                         for (val, label) in [
                             (ImageOutputFormat::Same, "Mesmo"),
@@ -1183,11 +1626,16 @@ impl XConversionMobileApp {
                     .checkbox(&mut self.cmp_cfg.image.lossless, "Lossless")
                     .changed();
                 if !self.cmp_cfg.image.lossless {
-                    ui.label(
-                        RichText::new(format!("Qualidade: {}%", self.cmp_cfg.image.quality))
-                            .size(12.0)
-                            .color(theme::TEXT_MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Qualidade").size(12.0).color(theme::TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}%", self.cmp_cfg.image.quality))
+                                    .size(12.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                    });
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut self.cmp_cfg.image.quality, 5..=100)
@@ -1195,15 +1643,15 @@ impl XConversionMobileApp {
                         )
                         .changed();
                 }
-                let adv_label = if self.cmp_advanced_open {
+                let adv_label = if self.cmp_image_adv_open {
                     "Controles avancados ▴"
                 } else {
                     "Controles avancados ▾"
                 };
                 if theme::ghost_button(ui, adv_label).clicked() {
-                    self.cmp_advanced_open = !self.cmp_advanced_open;
+                    self.cmp_image_adv_open = !self.cmp_image_adv_open;
                 }
-                if self.cmp_advanced_open {
+                if self.cmp_image_adv_open {
                     changed |= ui
                         .checkbox(&mut self.cmp_cfg.image.zopfli, "Zopfli (PNG extremo)")
                         .changed();
@@ -1211,14 +1659,18 @@ impl XConversionMobileApp {
                         .checkbox(&mut self.cmp_cfg.image.grayscale, "Escala de cinza")
                         .changed();
                     changed |= ui
-                        .checkbox(&mut self.cmp_cfg.image.strip_metadata, "Remover metadados")
+                        .checkbox(
+                            &mut self.cmp_cfg.image.strip_metadata,
+                            "Remover metadados",
+                        )
                         .changed();
                 }
             }
             FileCategory::Pdf => {
+                ui.label(RichText::new("Modo PDF").size(11.5).color(theme::TEXT_MUTED));
                 egui::ComboBox::from_id_salt("cmp_pdf_mode")
-                    .selected_text(format!("Modo PDF: {:?}", self.cmp_cfg.pdf.mode))
-                    .width(ui.available_width())
+                    .selected_text(format!("{:?}", self.cmp_cfg.pdf.mode))
+                    .width(inner_w)
                     .show_ui(ui, |ui| {
                         for (val, label) in [
                             (PdfMode::Lossless, "Sem perda (streams)"),
@@ -1233,14 +1685,20 @@ impl XConversionMobileApp {
                         }
                     });
                 if self.cmp_cfg.pdf.mode != PdfMode::Lossless {
-                    ui.label(
-                        RichText::new(format!(
-                            "Qualidade imagens: {}%",
-                            self.cmp_cfg.pdf.image_quality
-                        ))
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Qualidade das imagens")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}%", self.cmp_cfg.pdf.image_quality))
+                                    .size(12.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                    });
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut self.cmp_cfg.pdf.image_quality, 15..=95)
@@ -1268,14 +1726,20 @@ impl XConversionMobileApp {
                         "Minificar SVG e JSON",
                     )
                     .changed();
-                ui.label(
-                    RichText::new(format!(
-                        "Qualidade imagens: {}%",
-                        self.cmp_cfg.document.image_quality
-                    ))
-                    .size(12.0)
-                    .color(theme::TEXT_MUTED),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Qualidade das imagens")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}%", self.cmp_cfg.document.image_quality))
+                                .size(12.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    });
+                });
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut self.cmp_cfg.document.image_quality, 20..=95)
@@ -1284,12 +1748,14 @@ impl XConversionMobileApp {
                     .changed();
             }
             FileCategory::Archive | FileCategory::Other => {
+                ui.label(
+                    RichText::new("Algoritmo")
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
                 egui::ComboBox::from_id_salt("cmp_arc_fmt")
-                    .selected_text(format!(
-                        "Algoritmo: .{}",
-                        self.cmp_cfg.archive.format.extension()
-                    ))
-                    .width(ui.available_width())
+                    .selected_text(format!(".{}", self.cmp_cfg.archive.format.extension()))
+                    .width(inner_w)
                     .show_ui(ui, |ui| {
                         for (val, label) in [
                             (ArchiveFormat::Zst, "Zstandard (.zst)"),
@@ -1309,7 +1775,8 @@ impl XConversionMobileApp {
                                     ArchiveFormat::Br => 11,
                                     _ => 9,
                                 };
-                                self.cmp_cfg.archive.level = self.cmp_cfg.archive.level.clamp(1, max_l);
+                                self.cmp_cfg.archive.level =
+                                    self.cmp_cfg.archive.level.clamp(1, max_l);
                                 changed = true;
                             }
                         }
@@ -1319,11 +1786,16 @@ impl XConversionMobileApp {
                     ArchiveFormat::Br => 11,
                     _ => 9,
                 };
-                ui.label(
-                    RichText::new(format!("Nivel: {}", self.cmp_cfg.archive.level))
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Nivel").size(12.0).color(theme::TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}", self.cmp_cfg.archive.level))
+                                .size(12.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    });
+                });
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut self.cmp_cfg.archive.level, 1..=max_l)
@@ -1337,59 +1809,58 @@ impl XConversionMobileApp {
                     .checkbox(&mut self.cmp_cfg.archive.extract_mode, "Modo extracao")
                     .changed();
             }
-            FileCategory::Video | FileCategory::Audio => {
-                ui.label(
-                    RichText::new("Video/audio no Android requer FFmpeg instalado. Imagens, PDF, Docs e Arquivos rodam 100% nativos.")
-                        .size(11.5)
-                        .color(theme::ACCENT_WARN),
-                );
-            }
         }
         if changed {
             self.cmp_cfg.preset = CompressionPreset::Custom;
         }
     }
 
-    fn view_config(&mut self, ui: &mut egui::Ui) {
-        theme::card_frame().show(ui, |ui| {
+    fn view_settings(&mut self, ui: &mut egui::Ui, inner_w: f32) {
+        theme::surface_frame().show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.label(
-                RichText::new("MOTORES OFFLINE (RUST NATIVO)")
-                    .size(10.5)
-                    .color(theme::TEXT_MUTED),
+                RichText::new("Motores locais")
+                    .size(13.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
             );
+            let (ff_msg, ff_col) = match &self.ffmpeg_state {
+                FfmpegState::Ready { .. } => {
+                    ("FFmpeg embarcado: pronto (video e audio offline)", theme::ACCENT_OK)
+                }
+                FfmpegState::Preparing => ("FFmpeg embarcado: preparando...", theme::TEXT_MUTED),
+                FfmpegState::Unavailable(err) => (err.as_str(), theme::ACCENT_WARN),
+            };
+            ui.label(RichText::new(ff_msg).size(12.0).color(ff_col));
             ui.label(
-                RichText::new("• Imagens: PNG, JPG, WebP, GIF, BMP, ICO, TIFF, TGA, QOI, RAW, SVG")
-                    .size(12.0)
-                    .color(theme::ACCENT_OK),
+                RichText::new(
+                    "Rust nativo: imagem, RAW, SVG, PDF, dados (JSON/YAML/TOML/CSV) e arquivos (ZIP/7Z/ZST/XZ/GZ/BR).",
+                )
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
             );
-            ui.label(
-                RichText::new("• Documentos & PDF: PDF -> imagens, PDF compress, Office, SVG/JSON")
-                    .size(12.0)
-                    .color(theme::ACCENT_OK),
-            );
-            ui.label(
-                RichText::new("• Dados & Arquivos: JSON, YAML, TOML, CSV, ZIP, 7Z, ZST, XZ, GZ, BR")
-                    .size(12.0)
-                    .color(theme::ACCENT_OK),
-            );
-            ui.add_space(6.0);
-            if theme::primary_button(ui, "Abrir pasta Downloads", true).clicked() {
+            ui.add_space(4.0);
+            if theme::ghost_button(ui, "Abrir pasta Downloads").clicked() {
                 open_downloads_dir();
             }
         });
 
-        theme::card_frame().show(ui, |ui| {
+        theme::surface_frame().show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.label(
-                RichText::new("SAIDA DO COMPACTOR")
-                    .size(10.5)
-                    .color(theme::TEXT_MUTED),
+                RichText::new("Saida do Compactor")
+                    .size(13.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
             );
             ui.checkbox(
                 &mut self.cmp_cfg.keep_smaller_only,
                 "Manter original se nao diminuir",
             );
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Sufixo:").size(12.5).color(theme::TEXT_MUTED));
+                ui.label(RichText::new("Sufixo").size(12.5).color(theme::TEXT_MUTED));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.cmp_cfg.output_suffix)
                         .desired_width(110.0),
@@ -1397,26 +1868,20 @@ impl XConversionMobileApp {
             });
         });
 
-        theme::card_frame().show(ui, |ui| {
+        theme::surface_frame().show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.label(
-                RichText::new("PRESETS DO CONVERSOR")
-                    .size(10.5)
-                    .color(theme::TEXT_MUTED),
+                RichText::new("Presets do Conversor")
+                    .size(13.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
             );
-            let mut save_now = false;
             for p in &mut self.config.presets {
                 let label = p.display_sidebar_name();
-                ui.checkbox(&mut p.enabled, label);
-            }
-            if theme::primary_button(ui, "Salvar presets", true).clicked() {
-                save_now = true;
-            }
-            if save_now {
-                let res = self.config.save(&self.paths);
-                self.banner = Some(match res {
-                    Ok(()) => ("Presets salvos!".into(), theme::ACCENT_OK),
-                    Err(e) => (format!("Erro ao salvar: {e}"), theme::ACCENT_ERR),
-                });
+                if ui.checkbox(&mut p.enabled, label).changed() {
+                    self.presets_dirty = true;
+                }
             }
         });
     }
@@ -1427,7 +1892,11 @@ impl eframe::App for XConversionMobileApp {
         self.poll_picker();
         self.poll_channels();
 
-        if self.picker_waiting || self.conv_running || self.cmp_running {
+        if matches!(self.ffmpeg_state, FfmpegState::Preparing)
+            || self.picker_waiting
+            || self.conv_running
+            || self.cmp_running
+        {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
 
@@ -1439,10 +1908,10 @@ impl eframe::App for XConversionMobileApp {
                     .fill(theme::BG_PURE_BLACK)
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                     .inner_margin(Margin {
-                        left: (14.0 + in_left).round() as i8,
-                        right: (14.0 + in_right).round() as i8,
-                        top: (10.0 + in_top).round() as i8,
-                        bottom: 10,
+                        left: (12.0 + in_left).round() as i8,
+                        right: (12.0 + in_right).round() as i8,
+                        top: (8.0 + in_top).round() as i8,
+                        bottom: 8,
                     }),
             )
             .show(ctx, |ui| {
@@ -1452,7 +1921,7 @@ impl eframe::App for XConversionMobileApp {
         egui::TopBottomPanel::bottom("mobile_bottom")
             .frame(egui::Frame::new().fill(theme::BG_PURE_BLACK))
             .show(ctx, |ui| {
-                self.view_bottom_nav(ui, in_bottom);
+                self.view_bottom_dock_and_nav(ui, in_left, in_right, in_bottom);
             });
 
         egui::CentralPanel::default()
@@ -1467,34 +1936,55 @@ impl eframe::App for XConversionMobileApp {
                     }),
             )
             .show(ctx, |ui| {
+                let content_w = ui.available_width().max(240.0);
+                let inner_w = (content_w - 24.0).max(180.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_min_width(content_w);
+                        ui.set_max_width(content_w);
+
                         if let Some((msg, color)) = self.banner.clone() {
-                            theme::subcard_frame(false).show(ui, |ui| {
+                            theme::banner_frame(color).show(ui, |ui| {
+                                ui.set_min_width(inner_w);
+                                ui.set_max_width(inner_w);
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(msg).size(12.0).color(color));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg).size(12.0).color(color),
+                                        )
+                                        .wrap(),
+                                    );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if theme::ghost_button(ui, "×").clicked() {
+                                            if theme::ghost_button(ui, "Fechar").clicked() {
                                                 self.banner = None;
                                             }
                                         },
                                     );
                                 });
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                         }
 
                         match self.tab {
-                            MobileTab::Converter => self.view_converter(ui),
-                            MobileTab::Compactor => self.view_compactor(ui),
-                            MobileTab::Config => self.view_config(ui),
+                            MobileTab::Converter => self.view_converter(ui, content_w),
+                            MobileTab::Compactor => self.view_compactor(ui, content_w),
+                            MobileTab::Settings => self.view_settings(ui, inner_w),
                         }
                     });
             });
     }
+}
+
+fn summary_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.5).color(theme::TEXT_MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value).size(11.5).color(theme::TEXT_PRIMARY));
+        });
+    });
 }
 
 fn resolve_paths() -> AppPaths {
@@ -1502,7 +1992,8 @@ fn resolve_paths() -> AppPaths {
     if let Some(base) = crate::platform_android::internal_data_dir() {
         return AppPaths::from_base_dir(base);
     }
-    AppPaths::resolve().unwrap_or_else(|_| AppPaths::from_base_dir(std::env::temp_dir().join("xconversion")))
+    AppPaths::resolve()
+        .unwrap_or_else(|_| AppPaths::from_base_dir(std::env::temp_dir().join("xconversion")))
 }
 
 fn safe_insets() -> [f32; 4] {

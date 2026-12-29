@@ -68,10 +68,15 @@ enum AppMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DashTab {
     ConversionPresets,
-    Extras,
     Converter,
     Compactor,
-    Application,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    Extras,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +134,8 @@ enum Message {
     AutoCloseTick,
     FileDropped(PathBuf),
     SwitchTab(DashTab),
+    SelectSettingsSection(SettingsSection),
+    OpenExtrasSettings,
     Compactor(CompactorMsg),
     // Quick converter tab
     DismissBanner,
@@ -175,7 +182,7 @@ enum Message {
     ToggleInputGroup(String, bool),
     ResetPresets,
     SavePresets,
-    // Application tab
+    // Settings tab (General + Extras & Codecs)
     ChangeLanguage(AppLanguage),
     TogglePreferGpu(bool),
     ChangePreferredGpu(PreferredGpuVendor),
@@ -186,7 +193,6 @@ enum Message {
     RemoveEngine,
     InstallMenu,
     UninstallMenu,
-    // Extras & Codecs tab
     InstallExtraPack(ExtraPackId),
     RemoveExtraPack(ExtraPackId),
     DismissExtrasNotice,
@@ -217,7 +223,8 @@ struct XConversionApp {
     pending_files: Vec<PathBuf>,
     quick_preset_id: String,
     quick_transforms_open: bool,
-    // Application & Extras tab state
+    // Settings tab state
+    settings_section: SettingsSection,
     engine_status: Option<EngineStatus>,
     gpu_caps: Option<GpuCapabilities>,
     integration_status: IntegrationStatus,
@@ -292,6 +299,7 @@ impl XConversionApp {
             pending_files: Vec::new(),
             quick_preset_id: String::new(),
             quick_transforms_open: false,
+            settings_section: SettingsSection::General,
             engine_status: None,
             gpu_caps: None,
             integration_status,
@@ -655,9 +663,18 @@ impl XConversionApp {
             }
             Message::SwitchTab(tab) => {
                 self.tab = tab;
-                if matches!(tab, DashTab::Application | DashTab::Extras) {
+                if tab == DashTab::Settings {
                     self.spawn_refresh_status(false);
                 }
+            }
+            Message::SelectSettingsSection(section) => {
+                self.settings_section = section;
+                self.spawn_refresh_status(false);
+            }
+            Message::OpenExtrasSettings => {
+                self.tab = DashTab::Settings;
+                self.settings_section = SettingsSection::Extras;
+                self.spawn_refresh_status(false);
             }
             Message::DismissBanner => {
                 self.banner = None;
@@ -1638,10 +1655,6 @@ impl XConversionApp {
                 .padding([6, 14])
                 .style(theme::tab_button(self.tab == DashTab::ConversionPresets))
                 .on_press(Message::SwitchTab(DashTab::ConversionPresets)),
-            button(text(lang.pick("Extras & Codecs", "Extras & Codecs")).size(12))
-                .padding([6, 14])
-                .style(theme::tab_button(self.tab == DashTab::Extras))
-                .on_press(Message::SwitchTab(DashTab::Extras)),
             button(text(lang.pick("Converter", "Convert")).size(12))
                 .padding([6, 14])
                 .style(theme::tab_button(self.tab == DashTab::Converter))
@@ -1650,10 +1663,10 @@ impl XConversionApp {
                 .padding([6, 14])
                 .style(theme::tab_button(self.tab == DashTab::Compactor))
                 .on_press(Message::SwitchTab(DashTab::Compactor)),
-            button(text(lang.pick("Aplicativo", "Application")).size(12))
+            button(text(lang.pick("Configurações", "Settings")).size(12))
                 .padding([6, 14])
-                .style(theme::tab_button(self.tab == DashTab::Application))
-                .on_press(Message::SwitchTab(DashTab::Application)),
+                .style(theme::tab_button(self.tab == DashTab::Settings))
+                .on_press(Message::SwitchTab(DashTab::Settings)),
         ]
         .spacing(8);
 
@@ -1685,14 +1698,13 @@ impl XConversionApp {
 
         let page: Element<'_, Message> = match self.tab {
             DashTab::ConversionPresets => self.view_tab_presets_3col(),
-            DashTab::Extras => self.view_tab_extras(),
             DashTab::Converter => self.view_tab_convert(),
             DashTab::Compactor => {
                 let ffmpeg_ready = self.engine_status.as_ref().is_some_and(|e| e.installed);
                 self.compactor
                     .view(ffmpeg_ready, self.resolved_compactor_hw(), lang, Message::Compactor)
             }
-            DashTab::Application => self.view_tab_application(),
+            DashTab::Settings => self.view_tab_settings(),
         };
 
         root.push(page).into()
@@ -2214,7 +2226,7 @@ impl XConversionApp {
                     )
                     .padding([6, 12])
                     .style(theme::primary_button)
-                    .on_press(Message::SwitchTab(DashTab::Extras)),
+                    .on_press(Message::OpenExtrasSettings),
                     button(text(lang.pick("Dispensar", "Dismiss")).size(11))
                         .padding([6, 10])
                         .style(theme::ghost_button)
@@ -2716,7 +2728,7 @@ impl XConversionApp {
                         )
                         .padding([7, 14])
                         .style(theme::primary_button)
-                        .on_press(Message::SwitchTab(DashTab::Extras)),
+                        .on_press(Message::OpenExtrasSettings),
                     );
                 }
 
@@ -2918,7 +2930,42 @@ impl XConversionApp {
             .into()
     }
 
-    fn view_tab_application(&self) -> Element<'_, Message> {
+    fn view_tab_settings(&self) -> Element<'_, Message> {
+        let lang = self.lang();
+        let installed_count = self.config.installed_extras.len();
+        let total_count = ExtraPackId::ALL.len();
+        let extras_label = format!("Extras & Codecs ({installed_count}/{total_count})");
+
+        let subnav = row![
+            button(text(lang.pick("Geral", "General")).size(12))
+                .padding([6, 16])
+                .style(theme::segment_button(
+                    self.settings_section == SettingsSection::General
+                ))
+                .on_press(Message::SelectSettingsSection(SettingsSection::General)),
+            button(text(extras_label).size(12))
+                .padding([6, 16])
+                .style(theme::segment_button(
+                    self.settings_section == SettingsSection::Extras
+                ))
+                .on_press(Message::SelectSettingsSection(SettingsSection::Extras)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let body: Element<'_, Message> = match self.settings_section {
+            SettingsSection::General => self.view_settings_general(),
+            SettingsSection::Extras => self.view_tab_extras(),
+        };
+
+        column![subnav, horizontal_rule(1), body]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_settings_general(&self) -> Element<'_, Message> {
         let lang = self.lang();
 
         // === Language Selector Card ===

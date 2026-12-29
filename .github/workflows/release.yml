@@ -13,6 +13,18 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-test
+          cache-on-failure: true
+      - name: Run core tests
+        run: cargo test -p xconversion-core -p xcompactor-core
+
   build-windows:
     runs-on: windows-latest
     steps:
@@ -21,8 +33,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-release
-      - name: Run Windows tests
-        run: cargo test --release -p xconversion-core -p xcompactor-core
+          cache-on-failure: true
       - name: Build Windows release binaries + COM Shell DLL
         run: cargo build --release -p xconversion-ui -p xconversion-cli -p xconversion-shell
       - name: Build native Windows Setup.exe (Inno Setup 6)
@@ -60,14 +71,15 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config liblzma-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev libgtk-3-dev
+          sudo apt-get install -y pkg-config lld liblzma-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev libgtk-3-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-release
-      - name: Run tests
-        run: cargo test --release -p xconversion-core -p xcompactor-core
+          cache-on-failure: true
       - name: Build Linux release binaries
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: cargo build --release -p xconversion-ui -p xconversion-cli
       - name: Package Linux bundle
         run: |
@@ -129,6 +141,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-release
+          cache-on-failure: true
 
       - name: Cache patched cargo-apk
         id: cache-cargo-apk
@@ -228,7 +241,7 @@ jobs:
           path: artifacts/*.apk
 
   release:
-    needs: [build-windows, build-linux, build-android]
+    needs: [test, build-windows, build-linux, build-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

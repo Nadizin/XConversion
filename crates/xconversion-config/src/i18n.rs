@@ -57,7 +57,7 @@ impl fmt::Display for AppLanguage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResolvedLanguage {
     PtBr,
     En,

@@ -23,12 +23,20 @@ jobs:
           key: linux-test
           cache-on-failure: true
       - name: Run core tests
-        run: cargo test -p xconversion-core -p xcompactor-core
+        run: cargo test -p xconversion-config -p xconversion-core -p xcompactor-core
 
   build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Configure Windows Defender exclusions for faster Rust builds
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

@@ -8,10 +8,9 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [target.'cfg(windows)'.dependencies]
-xconversion-core = { path = "../xconversion-core" }
-windows-core = "0.58"
-windows = { version = "0.58", features = [
-    "implement",
+xconversion-config = { path = "../xconversion-config" }
+windows-core = "0.62"
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",

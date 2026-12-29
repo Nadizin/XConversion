@@ -8,9 +8,9 @@ mod win_shell {
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::SystemTime;
 
-    use windows::core::{implement, IUnknown, Interface, GUID, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_NOINTERFACE, HMODULE, MAX_PATH, S_FALSE, S_OK,
     };
@@ -26,8 +26,9 @@ mod win_shell {
         IShellItemArray, ECF_DEFAULT, ECF_HASSUBCOMMANDS, ECF_SEPARATORBEFORE, ECS_ENABLED,
         ECS_HIDDEN, SIGDN_FILESYSPATH,
     };
+    use windows_core::{implement, IUnknown, Interface, Ref, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
-    use xconversion_core::{AppConfig, AppPaths};
+    use xconversion_config::{AppConfig, AppPaths};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -37,13 +38,13 @@ mod win_shell {
 
     static OBJECT_COUNT: AtomicU32 = AtomicU32::new(0);
 
-    fn alloc_co_task_pwstr(text: &str) -> windows::core::Result<PWSTR> {
+    fn alloc_co_task_pwstr(text: &str) -> windows_core::Result<PWSTR> {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = wide.len() * std::mem::size_of::<u16>();
         unsafe {
             let ptr = CoTaskMemAlloc(bytes) as *mut u16;
             if ptr.is_null() {
-                return Err(windows::core::Error::from_win32());
+                return Err(windows_core::Error::from_thread());
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             Ok(PWSTR(ptr))
@@ -61,7 +62,7 @@ mod win_shell {
             );
             if ok.is_ok() {
                 let mut buf = [0u16; MAX_PATH as usize];
-                let len = GetModuleFileNameW(hmodule, &mut buf) as usize;
+                let len = GetModuleFileNameW(Some(hmodule), &mut buf) as usize;
                 if len > 0 {
                     let dll_path = PathBuf::from(OsString::from_wide(&buf[..len]));
                     if let Some(dir) = dll_path.parent() {
@@ -97,10 +98,41 @@ mod win_shell {
         out
     }
 
-    fn load_config() -> AppConfig {
-        AppPaths::resolve()
-            .and_then(|p| AppConfig::load_or_create(&p))
-            .unwrap_or_default()
+    struct CachedShellConfig {
+        stamp: (Option<SystemTime>, u64),
+        config: Arc<AppConfig>,
+    }
+
+    static CONFIG_CACHE: OnceLock<Mutex<Option<CachedShellConfig>>> = OnceLock::new();
+
+    fn load_config() -> Arc<AppConfig> {
+        let Ok(paths) = AppPaths::resolve() else {
+            return Arc::new(AppConfig::default());
+        };
+        let cfg_path = paths.config_file();
+        let stamp = std::fs::metadata(&cfg_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+
+        let cache = CONFIG_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let (Some(ref cached), Some(cur_stamp)) = (&*guard, stamp) {
+                if cached.stamp == cur_stamp {
+                    return Arc::clone(&cached.config);
+                }
+            }
+        }
+
+        let loaded = Arc::new(AppConfig::load_or_create(&paths).unwrap_or_default());
+        if let Some(cur_stamp) = stamp {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some(CachedShellConfig {
+                    stamp: cur_stamp,
+                    config: Arc::clone(&loaded),
+                });
+            }
+        }
+        loaded
     }
 
     // =========================================================================
@@ -123,32 +155,38 @@ mod win_shell {
     }
 
     impl IExplorerCommand_Impl for RootExplorerCommand_Impl {
-        fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+        fn GetTitle(
+            &self,
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr("XConversion")
         }
 
-        fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+        fn GetIcon(
+            &self,
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             let exe = resolve_xconversion_exe();
             alloc_co_task_pwstr(&format!("{},0", exe.display()))
         }
 
         fn GetToolTip(
             &self,
-            _psiitemarray: Option<&IShellItemArray>,
-        ) -> windows::core::Result<PWSTR> {
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr("Converter arquivos rapidamente com XConversion")
         }
 
-        fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
+        fn GetCanonicalName(&self) -> windows_core::Result<GUID> {
             Ok(CLSID_XCONVERSION_COMMAND)
         }
 
         fn GetState(
             &self,
-            psiitemarray: Option<&IShellItemArray>,
-            _foktobeslow: windows::Win32::Foundation::BOOL,
-        ) -> windows::core::Result<u32> {
-            let paths = extract_selected_paths(psiitemarray);
+            psiitemarray: Ref<'_, IShellItemArray>,
+            _foktobeslow: BOOL,
+        ) -> windows_core::Result<u32> {
+            let paths = extract_selected_paths(psiitemarray.as_ref());
             if paths.is_empty() {
                 return Ok(ECS_HIDDEN.0 as u32);
             }
@@ -165,30 +203,41 @@ mod win_shell {
 
         fn Invoke(
             &self,
-            _psiitemarray: Option<&IShellItemArray>,
-            _pbc: Option<&IBindCtx>,
-        ) -> windows::core::Result<()> {
+            _psiitemarray: Ref<'_, IShellItemArray>,
+            _pbc: Ref<'_, IBindCtx>,
+        ) -> windows_core::Result<()> {
             Ok(())
         }
 
-        fn GetFlags(&self) -> windows::core::Result<u32> {
+        fn GetFlags(&self) -> windows_core::Result<u32> {
             Ok(ECF_HASSUBCOMMANDS.0 as u32)
         }
 
-        fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
+        fn EnumSubCommands(&self) -> windows_core::Result<IEnumExplorerCommand> {
             let cfg = load_config();
             let mut items: Vec<IExplorerCommand> = Vec::new();
             let mut folders: Vec<(String, Vec<IExplorerCommand>)> = Vec::new();
 
-            for p in cfg.presets.into_iter().filter(|p| p.enabled) {
+            for p in cfg.presets.iter().filter(|p| p.enabled) {
                 if p.folder_path.is_empty() {
                     items.push(
-                        PresetExplorerCommand::new(p.id, p.name, p.input_extensions, false).into(),
+                        PresetExplorerCommand::new(
+                            p.id.clone(),
+                            p.name.clone(),
+                            p.input_extensions.clone(),
+                            false,
+                        )
+                        .into(),
                     );
                 } else {
                     let folder_name = p.folder_path[0].clone();
-                    let child: IExplorerCommand =
-                        PresetExplorerCommand::new(p.id, p.name, p.input_extensions, false).into();
+                    let child: IExplorerCommand = PresetExplorerCommand::new(
+                        p.id.clone(),
+                        p.name.clone(),
+                        p.input_extensions.clone(),
+                        false,
+                    )
+                    .into();
                     if let Some((_, list)) = folders.iter_mut().find(|(n, _)| n == &folder_name) {
                         list.push(child);
                     } else {
@@ -267,32 +316,40 @@ mod win_shell {
     }
 
     impl IExplorerCommand_Impl for FolderExplorerCommand_Impl {
-        fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+        fn GetTitle(
+            &self,
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr(&self.title)
         }
 
-        fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+        fn GetIcon(
+            &self,
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr(self.icon)
         }
 
         fn GetToolTip(
             &self,
-            _psiitemarray: Option<&IShellItemArray>,
-        ) -> windows::core::Result<PWSTR> {
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr(&self.title)
         }
 
-        fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
+        fn GetCanonicalName(&self) -> windows_core::Result<GUID> {
             Ok(GUID::zeroed())
         }
 
         fn GetState(
             &self,
-            psiitemarray: Option<&IShellItemArray>,
-            foktobeslow: windows::Win32::Foundation::BOOL,
-        ) -> windows::core::Result<u32> {
+            psiitemarray: Ref<'_, IShellItemArray>,
+            foktobeslow: BOOL,
+        ) -> windows_core::Result<u32> {
             for child in &self.children {
-                if let Ok(state) = unsafe { child.GetState(psiitemarray, foktobeslow) } {
+                if let Ok(state) =
+                    unsafe { child.GetState(psiitemarray.as_ref(), foktobeslow.as_bool()) }
+                {
                     if state != (ECS_HIDDEN.0 as u32) {
                         return Ok(ECS_ENABLED.0 as u32);
                     }
@@ -303,17 +360,17 @@ mod win_shell {
 
         fn Invoke(
             &self,
-            _psiitemarray: Option<&IShellItemArray>,
-            _pbc: Option<&IBindCtx>,
-        ) -> windows::core::Result<()> {
+            _psiitemarray: Ref<'_, IShellItemArray>,
+            _pbc: Ref<'_, IBindCtx>,
+        ) -> windows_core::Result<()> {
             Ok(())
         }
 
-        fn GetFlags(&self) -> windows::core::Result<u32> {
+        fn GetFlags(&self) -> windows_core::Result<u32> {
             Ok(ECF_HASSUBCOMMANDS.0 as u32)
         }
 
-        fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
+        fn EnumSubCommands(&self) -> windows_core::Result<IEnumExplorerCommand> {
             Ok(PresetEnumerator::new(self.children.clone()).into())
         }
     }
@@ -353,38 +410,44 @@ mod win_shell {
     }
 
     impl IExplorerCommand_Impl for PresetExplorerCommand_Impl {
-        fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+        fn GetTitle(
+            &self,
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr(&self.title)
         }
 
-        fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+        fn GetIcon(
+            &self,
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             if self.is_settings {
                 alloc_co_task_pwstr("imageres.dll,-114")
             } else {
-                Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+                Err(windows_core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
             }
         }
 
         fn GetToolTip(
             &self,
-            _psiitemarray: Option<&IShellItemArray>,
-        ) -> windows::core::Result<PWSTR> {
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr(&self.title)
         }
 
-        fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
+        fn GetCanonicalName(&self) -> windows_core::Result<GUID> {
             Ok(GUID::zeroed())
         }
 
         fn GetState(
             &self,
-            psiitemarray: Option<&IShellItemArray>,
-            _foktobeslow: windows::Win32::Foundation::BOOL,
-        ) -> windows::core::Result<u32> {
+            psiitemarray: Ref<'_, IShellItemArray>,
+            _foktobeslow: BOOL,
+        ) -> windows_core::Result<u32> {
             if self.is_settings {
                 return Ok(ECS_ENABLED.0 as u32);
             }
-            let paths = extract_selected_paths(psiitemarray);
+            let paths = extract_selected_paths(psiitemarray.as_ref());
             if paths.is_empty() {
                 return Ok(ECS_ENABLED.0 as u32);
             }
@@ -407,9 +470,9 @@ mod win_shell {
 
         fn Invoke(
             &self,
-            psiitemarray: Option<&IShellItemArray>,
-            _pbc: Option<&IBindCtx>,
-        ) -> windows::core::Result<()> {
+            psiitemarray: Ref<'_, IShellItemArray>,
+            _pbc: Ref<'_, IBindCtx>,
+        ) -> windows_core::Result<()> {
             let exe = resolve_xconversion_exe();
             let mut cmd = Command::new(exe);
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -417,7 +480,7 @@ mod win_shell {
             if self.is_settings {
                 cmd.arg("settings");
             } else {
-                let paths = extract_selected_paths(psiitemarray);
+                let paths = extract_selected_paths(psiitemarray.as_ref());
                 if paths.is_empty() {
                     return Ok(());
                 }
@@ -431,7 +494,7 @@ mod win_shell {
             Ok(())
         }
 
-        fn GetFlags(&self) -> windows::core::Result<u32> {
+        fn GetFlags(&self) -> windows_core::Result<u32> {
             if self.is_settings {
                 Ok(ECF_SEPARATORBEFORE.0 as u32)
             } else {
@@ -439,8 +502,8 @@ mod win_shell {
             }
         }
 
-        fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
-            Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+        fn EnumSubCommands(&self) -> windows_core::Result<IEnumExplorerCommand> {
+            Err(windows_core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
         }
     }
 
@@ -472,31 +535,37 @@ mod win_shell {
     }
 
     impl IExplorerCommand_Impl for CompactExplorerCommand_Impl {
-        fn GetTitle(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
+        fn GetTitle(
+            &self,
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr(&self.title)
         }
 
-        fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-            Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+        fn GetIcon(
+            &self,
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
+            Err(windows_core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
         }
 
         fn GetToolTip(
             &self,
-            _psiitemarray: Option<&IShellItemArray>,
-        ) -> windows::core::Result<PWSTR> {
+            _psiitemarray: Ref<'_, IShellItemArray>,
+        ) -> windows_core::Result<PWSTR> {
             alloc_co_task_pwstr(&self.title)
         }
 
-        fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
+        fn GetCanonicalName(&self) -> windows_core::Result<GUID> {
             Ok(GUID::zeroed())
         }
 
         fn GetState(
             &self,
-            psiitemarray: Option<&IShellItemArray>,
-            _foktobeslow: windows::Win32::Foundation::BOOL,
-        ) -> windows::core::Result<u32> {
-            if extract_selected_paths(psiitemarray).is_empty() {
+            psiitemarray: Ref<'_, IShellItemArray>,
+            _foktobeslow: BOOL,
+        ) -> windows_core::Result<u32> {
+            if extract_selected_paths(psiitemarray.as_ref()).is_empty() {
                 Ok(ECS_HIDDEN.0 as u32)
             } else {
                 Ok(ECS_ENABLED.0 as u32)
@@ -505,10 +574,10 @@ mod win_shell {
 
         fn Invoke(
             &self,
-            psiitemarray: Option<&IShellItemArray>,
-            _pbc: Option<&IBindCtx>,
-        ) -> windows::core::Result<()> {
-            let paths = extract_selected_paths(psiitemarray);
+            psiitemarray: Ref<'_, IShellItemArray>,
+            _pbc: Ref<'_, IBindCtx>,
+        ) -> windows_core::Result<()> {
+            let paths = extract_selected_paths(psiitemarray.as_ref());
             if paths.is_empty() {
                 return Ok(());
             }
@@ -526,12 +595,12 @@ mod win_shell {
             Ok(())
         }
 
-        fn GetFlags(&self) -> windows::core::Result<u32> {
+        fn GetFlags(&self) -> windows_core::Result<u32> {
             Ok(ECF_DEFAULT.0 as u32)
         }
 
-        fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
-            Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+        fn EnumSubCommands(&self) -> windows_core::Result<IEnumExplorerCommand> {
+            Err(windows_core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
         }
     }
 
@@ -592,19 +661,19 @@ mod win_shell {
             }
         }
 
-        fn Skip(&self, celt: u32) -> windows::core::Result<()> {
+        fn Skip(&self, celt: u32) -> windows_core::Result<()> {
             let mut idx = self.index.lock().unwrap();
             *idx = (*idx).saturating_add(celt as usize).min(self.items.len());
             Ok(())
         }
 
-        fn Reset(&self) -> windows::core::Result<()> {
+        fn Reset(&self) -> windows_core::Result<()> {
             let mut idx = self.index.lock().unwrap();
             *idx = 0;
             Ok(())
         }
 
-        fn Clone(&self) -> windows::core::Result<IEnumExplorerCommand> {
+        fn Clone(&self) -> windows_core::Result<IEnumExplorerCommand> {
             let current = *self.index.lock().unwrap();
             let clone = PresetEnumerator {
                 items: self.items.clone(),
@@ -624,12 +693,14 @@ mod win_shell {
     impl IClassFactory_Impl for ShellClassFactory_Impl {
         fn CreateInstance(
             &self,
-            punkouter: Option<&IUnknown>,
+            punkouter: Ref<'_, IUnknown>,
             riid: *const GUID,
             ppvobject: *mut *mut core::ffi::c_void,
-        ) -> windows::core::Result<()> {
+        ) -> windows_core::Result<()> {
             if punkouter.is_some() {
-                return Err(windows::Win32::Foundation::CLASS_E_NOAGGREGATION.into());
+                return Err(windows_core::Error::from(
+                    windows::Win32::Foundation::CLASS_E_NOAGGREGATION,
+                ));
             }
             if riid.is_null() || ppvobject.is_null() {
                 return Err(E_INVALIDARG.into());
@@ -638,7 +709,7 @@ mod win_shell {
             unsafe { cmd.query(riid, ppvobject).ok() }
         }
 
-        fn LockServer(&self, flock: windows::Win32::Foundation::BOOL) -> windows::core::Result<()> {
+        fn LockServer(&self, flock: BOOL) -> windows_core::Result<()> {
             if flock.as_bool() {
                 OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
             } else {

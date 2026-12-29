@@ -1,6 +1,6 @@
 use iced::widget::{
-    button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row, slider,
-    text, text_input, toggler, Space,
+    button, checkbox, column, container, horizontal_rule, lazy, pick_list, progress_bar, row,
+    slider, text, text_input, toggler, Space,
 };
 use iced::{Alignment, Color, Element, Length, Task};
 use std::collections::{HashMap, HashSet};
@@ -342,7 +342,7 @@ pub enum CompactorMsg {
     PickFiles,
     PickFolder,
     PathDropped(PathBuf),
-    FilesLoaded(Vec<(PathBuf, u64)>),
+    FilesLoaded(Vec<(PathBuf, u64, FileCategory)>),
     RemoveItem(String),
     ClearQueue,
     SelectCategory(FileCategory),
@@ -440,12 +440,15 @@ pub struct CompactorItem {
     pub output_size: Option<u64>,
     pub saved_percent: Option<f64>,
     pub error: Option<String>,
+    pub rev: u64,
 }
 
 pub struct CompactorState {
     pub config: CompressionConfig,
     pub active_category: FileCategory,
     pub queue: Vec<CompactorItem>,
+    id_index: HashMap<String, usize>,
+    total_bytes: u64,
     pub is_running: bool,
     pub cancel_handle: Option<BatchCancelHandle>,
     pub last_summary: Option<BatchSummary>,
@@ -478,6 +481,8 @@ impl Default for CompactorState {
             config,
             active_category: FileCategory::Video,
             queue: Vec::new(),
+            id_index: HashMap::new(),
+            total_bytes: 0,
             is_running: false,
             cancel_handle: None,
             last_summary: None,
@@ -491,9 +496,19 @@ impl Default for CompactorState {
 }
 
 impl CompactorState {
-    pub fn add_entries(&mut self, entries: Vec<(PathBuf, u64)>) {
+    fn rebuild_index(&mut self) {
+        self.id_index.clear();
+        self.id_index.reserve(self.queue.len());
+        self.total_bytes = 0;
+        for (idx, item) in self.queue.iter().enumerate() {
+            self.id_index.insert(item.id.clone(), idx);
+            self.total_bytes += item.size_bytes;
+        }
+    }
+
+    pub fn add_entries(&mut self, entries: Vec<(PathBuf, u64, FileCategory)>) {
         let mut seen: HashSet<PathBuf> = self.queue.iter().map(|i| i.path.clone()).collect();
-        for (p, size_bytes) in entries {
+        for (p, size_bytes, category) in entries {
             if !seen.insert(p.clone()) {
                 continue;
             }
@@ -501,9 +516,12 @@ impl CompactorState {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| p.display().to_string());
-            let category = detect_category(&p);
+            let id = uuid::Uuid::new_v4().to_string();
+            let idx = self.queue.len();
+            self.id_index.insert(id.clone(), idx);
+            self.total_bytes += size_bytes;
             self.queue.push(CompactorItem {
-                id: uuid::Uuid::new_v4().to_string(),
+                id,
                 path: p,
                 name,
                 category,
@@ -516,6 +534,7 @@ impl CompactorState {
                 output_size: None,
                 saved_percent: None,
                 error: None,
+                rev: 0,
             });
         }
         if let Some(first) = self.queue.first() {
@@ -538,26 +557,32 @@ impl CompactorState {
     pub fn apply_signal(&mut self, sig: CompactorSignal, lang: ResolvedLanguage) -> Option<String> {
         match sig {
             CompactorSignal::Progress(prog) => {
-                if let Some(item) = self.queue.iter_mut().find(|i| i.id == prog.id) {
-                    item.status = prog.status;
-                    item.percent = prog.percent;
-                    item.stage = prog.stage;
-                    item.speed = prog.speed;
+                if let Some(&idx) = self.id_index.get(&prog.id) {
+                    if let Some(item) = self.queue.get_mut(idx) {
+                        item.status = prog.status;
+                        item.percent = prog.percent;
+                        item.stage = prog.stage;
+                        item.speed = prog.speed;
+                        item.rev = item.rev.wrapping_add(1);
+                    }
                 }
                 None
             }
             CompactorSignal::ItemDone(res) => {
-                if let Some(item) = self.queue.iter_mut().find(|i| i.id == res.id) {
-                    item.status = res.status;
-                    item.percent = 100.0;
-                    item.output_path = res.output_path.map(PathBuf::from);
-                    item.output_size = Some(res.compressed_size);
-                    item.saved_percent = Some(res.saved_percent);
-                    item.error = res.error;
-                    item.stage = res
-                        .message
-                        .unwrap_or_else(|| lang.pick("Concluído", "Done").into());
-                    item.speed = None;
+                if let Some(&idx) = self.id_index.get(&res.id) {
+                    if let Some(item) = self.queue.get_mut(idx) {
+                        item.status = res.status;
+                        item.percent = 100.0;
+                        item.output_path = res.output_path.map(PathBuf::from);
+                        item.output_size = Some(res.compressed_size);
+                        item.saved_percent = Some(res.saved_percent);
+                        item.error = res.error;
+                        item.stage = res
+                            .message
+                            .unwrap_or_else(|| lang.pick("Concluído", "Done").into());
+                        item.speed = None;
+                        item.rev = item.rev.wrapping_add(1);
+                    }
                 }
                 None
             }
@@ -634,7 +659,8 @@ impl CompactorState {
                                 .filter(|p| p.is_file())
                                 .map(|p| {
                                     let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                                    (p, size)
+                                    let cat = detect_category(&p);
+                                    (p, size, cat)
                                 })
                                 .collect()
                         })
@@ -677,7 +703,8 @@ impl CompactorState {
                         tokio::task::spawn_blocking(move || {
                             if path.is_file() {
                                 let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                                vec![(path, size)]
+                                let cat = detect_category(&path);
+                                vec![(path, size, cat)]
                             } else if path.is_dir() {
                                 let mut collected = Vec::new();
                                 collect_files_recursive(&path, &mut collected);
@@ -697,11 +724,14 @@ impl CompactorState {
             CompactorMsg::RemoveItem(id) => {
                 if !self.is_running {
                     self.queue.retain(|i| i.id != id);
+                    self.rebuild_index();
                 }
             }
             CompactorMsg::ClearQueue => {
                 if !self.is_running {
                     self.queue.clear();
+                    self.id_index.clear();
+                    self.total_bytes = 0;
                     self.last_summary = None;
                 }
             }
@@ -1143,12 +1173,13 @@ impl CompactorState {
         self.config = cfg.clone();
         self.sync_texts_from_config();
 
-        let entries: Vec<(PathBuf, u64)> = files
+        let entries: Vec<(PathBuf, u64, FileCategory)> = files
             .into_iter()
             .filter(|p| p.is_file())
             .map(|p| {
                 let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                (p, size)
+                let cat = detect_category(&p);
+                (p, size, cat)
             })
             .collect();
         self.add_entries(entries);
@@ -1201,8 +1232,12 @@ impl CompactorState {
         wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
     ) -> Element<'_, M> {
         let mut col = column![].spacing(8);
+        let running = self.is_running;
         for item in &self.queue {
-            col = col.push(self.view_queue_item(item, false, lang, wrap));
+            let key = (item.id.clone(), item.rev, running, false, lang);
+            col = col.push(lazy(key, move |_| {
+                view_queue_item_owned(item, running, false, lang, wrap)
+            }));
         }
         theme::vscroll(col).into()
     }
@@ -1289,7 +1324,7 @@ impl CompactorState {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let total_size: u64 = self.queue.iter().map(|i| i.size_bytes).sum();
+        let total_size = self.total_bytes;
         let queue_header = row![
             text(format!(
                 "{} ({})",
@@ -1331,8 +1366,12 @@ impl CompactorState {
             .into()
         } else {
             let mut col = column![].spacing(6);
+            let running = self.is_running;
             for item in &self.queue {
-                col = col.push(self.view_queue_item(item, true, lang, wrap));
+                let key = (item.id.clone(), item.rev, running, true, lang);
+                col = col.push(lazy(key, move |_| {
+                    view_queue_item_owned(item, running, true, lang, wrap)
+                }));
             }
             theme::vscroll(col).into()
         };
@@ -1507,109 +1546,6 @@ impl CompactorState {
         .padding(12)
         .style(theme::card_style)
         .into()
-    }
-
-    fn view_queue_item<'a, M: 'static + Clone>(
-        &self,
-        item: &'a CompactorItem,
-        show_send_to_converter: bool,
-        lang: ResolvedLanguage,
-        wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
-    ) -> Element<'a, M> {
-        let cat_badge = category_short(item.category, lang);
-        let status_color = match item.status {
-            JobStatus::Done => theme::ACCENT_OK,
-            JobStatus::Error => theme::ACCENT_ERR,
-            JobStatus::SkippedKeptOriginal | JobStatus::Cancelled => theme::ACCENT_WARN,
-            _ => theme::TEXT_MUTED,
-        };
-        let detail = match item.status {
-            JobStatus::Done => {
-                if let (Some(out), Some(pct)) = (item.output_size, item.saved_percent) {
-                    format!(
-                        "{} -> {} ({:.1}%)",
-                        format_bytes(item.size_bytes),
-                        format_bytes(out),
-                        pct
-                    )
-                } else {
-                    format_bytes(item.size_bytes)
-                }
-            }
-            JobStatus::Error => item
-                .error
-                .clone()
-                .unwrap_or_else(|| lang.pick("Erro ao compactar", "Compression error").into()),
-            JobStatus::Running => {
-                let spd = item
-                    .speed
-                    .as_deref()
-                    .map(|s| format!(" • {s}"))
-                    .unwrap_or_default();
-                format!("{} ({:.0}%){spd}", item.stage, item.percent)
-            }
-            _ => format!("{} • {}", format_bytes(item.size_bytes), item.stage),
-        };
-
-        let mut header = row![
-            container(text(cat_badge).size(10).color(theme::TEXT_MUTED))
-                .padding([2, 6])
-                .style(theme::pill_style(theme::BORDER_SUBTLE, theme::TEXT_MUTED)),
-            text(&item.name).size(12).color(theme::TEXT_PRIMARY),
-            Space::with_width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        if !self.is_running {
-            header = header.push(
-                button(text("×").size(12))
-                    .padding([1, 6])
-                    .style(theme::ghost_button)
-                    .on_press(wrap(CompactorMsg::RemoveItem(item.id.clone()))),
-            );
-        }
-
-        let bar_style = if matches!(item.status, JobStatus::Done) {
-            theme::ok_progress
-        } else {
-            theme::white_progress
-        };
-
-        let mut body = column![header, text(detail).size(11).color(status_color)].spacing(4);
-        if matches!(item.status, JobStatus::Running | JobStatus::Done) {
-            body = body.push(
-                progress_bar(0.0..=100.0, item.percent as f32)
-                    .height(4)
-                    .style(bar_style),
-            );
-        }
-        if matches!(item.status, JobStatus::Done) {
-            if let Some(ref out) = item.output_path {
-                let mut actions = row![button(
-                    text(lang.pick("Abrir pasta", "Open folder")).size(11)
-                )
-                .padding([3, 9])
-                .style(theme::ghost_button)
-                .on_press(wrap(CompactorMsg::OpenOutputFolder(out.clone())))]
-                .spacing(6);
-                if show_send_to_converter {
-                    actions = actions.push(
-                        button(text(lang.pick("Enviar p/ Converter", "Send to Converter")).size(11))
-                            .padding([3, 9])
-                            .style(theme::ghost_button)
-                            .on_press(wrap(CompactorMsg::SendToConverter(out.clone()))),
-                    );
-                }
-                body = body.push(actions);
-            }
-        }
-
-        container(body)
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(theme::card_style)
-            .into()
     }
 
     fn view_config_column<M: 'static + Clone>(
@@ -2712,7 +2648,110 @@ pub fn open_in_file_manager(path: &std::path::Path) {
     }
 }
 
-fn collect_files_recursive(dir: &PathBuf, out: &mut Vec<(PathBuf, u64)>) {
+fn view_queue_item_owned<M: 'static + Clone>(
+    item: &CompactorItem,
+    is_running: bool,
+    show_send_to_converter: bool,
+    lang: ResolvedLanguage,
+    wrap: impl Fn(CompactorMsg) -> M + Copy + 'static,
+) -> Element<'static, M> {
+    let cat_badge = category_short(item.category, lang);
+    let status_color = match item.status {
+        JobStatus::Done => theme::ACCENT_OK,
+        JobStatus::Error => theme::ACCENT_ERR,
+        JobStatus::SkippedKeptOriginal | JobStatus::Cancelled => theme::ACCENT_WARN,
+        _ => theme::TEXT_MUTED,
+    };
+    let detail = match item.status {
+        JobStatus::Done => {
+            if let (Some(out), Some(pct)) = (item.output_size, item.saved_percent) {
+                format!(
+                    "{} -> {} ({:.1}%)",
+                    format_bytes(item.size_bytes),
+                    format_bytes(out),
+                    pct
+                )
+            } else {
+                format_bytes(item.size_bytes)
+            }
+        }
+        JobStatus::Error => item
+            .error
+            .clone()
+            .unwrap_or_else(|| lang.pick("Erro ao compactar", "Compression error").into()),
+        JobStatus::Running => {
+            let spd = item
+                .speed
+                .as_deref()
+                .map(|s| format!(" • {s}"))
+                .unwrap_or_default();
+            format!("{} ({:.0}%){spd}", item.stage, item.percent)
+        }
+        _ => format!("{} • {}", format_bytes(item.size_bytes), item.stage),
+    };
+
+    let mut header = row![
+        container(text(cat_badge).size(10).color(theme::TEXT_MUTED))
+            .padding([2, 6])
+            .style(theme::pill_style(theme::BORDER_SUBTLE, theme::TEXT_MUTED)),
+        text(item.name.clone()).size(12).color(theme::TEXT_PRIMARY),
+        Space::with_width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if !is_running {
+        header = header.push(
+            button(text("×").size(12))
+                .padding([1, 6])
+                .style(theme::ghost_button)
+                .on_press(wrap(CompactorMsg::RemoveItem(item.id.clone()))),
+        );
+    }
+
+    let bar_style = if matches!(item.status, JobStatus::Done) {
+        theme::ok_progress
+    } else {
+        theme::white_progress
+    };
+
+    let mut body = column![header, text(detail).size(11).color(status_color)].spacing(4);
+    if matches!(item.status, JobStatus::Running | JobStatus::Done) {
+        body = body.push(
+            progress_bar(0.0..=100.0, item.percent as f32)
+                .height(4)
+                .style(bar_style),
+        );
+    }
+    if matches!(item.status, JobStatus::Done) {
+        if let Some(ref out) = item.output_path {
+            let mut actions = row![button(
+                text(lang.pick("Abrir pasta", "Open folder")).size(11)
+            )
+            .padding([3, 9])
+            .style(theme::ghost_button)
+            .on_press(wrap(CompactorMsg::OpenOutputFolder(out.clone())))]
+            .spacing(6);
+            if show_send_to_converter {
+                actions = actions.push(
+                    button(text(lang.pick("Enviar p/ Converter", "Send to Converter")).size(11))
+                        .padding([3, 9])
+                        .style(theme::ghost_button)
+                        .on_press(wrap(CompactorMsg::SendToConverter(out.clone()))),
+                );
+            }
+            body = body.push(actions);
+        }
+    }
+
+    container(body)
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(theme::card_style)
+        .into()
+}
+
+fn collect_files_recursive(dir: &PathBuf, out: &mut Vec<(PathBuf, u64, FileCategory)>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -2720,7 +2759,8 @@ fn collect_files_recursive(dir: &PathBuf, out: &mut Vec<(PathBuf, u64)>) {
                 collect_files_recursive(&p, out);
             } else if p.is_file() {
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                out.push((p, size));
+                let cat = detect_category(&p);
+                out.push((p, size, cat));
             }
         }
     }

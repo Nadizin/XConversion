@@ -2,7 +2,7 @@
 ; Compilar: ISCC.exe packaging\windows\XConversion.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.6.4"
+  #define AppVersion "0.6.5"
 #endif
 
 #ifndef BinDir

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+xconversion-config = { path = "../xconversion-config" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

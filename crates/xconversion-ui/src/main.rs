@@ -7,8 +7,8 @@ use compactor_tab::{CompactorMsg, CompactorState};
 
 use clap::{Parser, Subcommand};
 use iced::widget::{
-    button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row, slider,
-    text, text_input, toggler, Space,
+    button, checkbox, column, container, horizontal_rule, lazy, pick_list, progress_bar, row,
+    slider, text, text_input, toggler, Space,
 };
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use std::collections::{HashMap, HashSet};
@@ -101,6 +101,7 @@ struct JobCard {
     preset_name: String,
     backend: Option<ConversionBackend>,
     phase: JobPhase,
+    rev: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -149,8 +150,8 @@ struct CachedBatchCompat {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Worker(WorkerSignal),
-    CompactorSignal(compactor_tab::CompactorSignal),
+    WorkerBatch(Vec<WorkerSignal>),
+    CompactorBatch(Vec<compactor_tab::CompactorSignal>),
     AutoCloseTick,
     FileDropped(PathBuf),
     SwitchTab(DashTab),
@@ -410,11 +411,15 @@ impl XConversionApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
-            receiver_subscription("worker-signals", Arc::clone(&self.rx), Message::Worker),
+            receiver_subscription(
+                "worker-signals",
+                Arc::clone(&self.rx),
+                Message::WorkerBatch,
+            ),
             receiver_subscription(
                 "compactor-signals",
                 Arc::clone(&self.compactor.rx),
-                Message::CompactorSignal,
+                Message::CompactorBatch,
             ),
         ];
 
@@ -649,21 +654,28 @@ impl XConversionApp {
     fn update(&mut self, message: Message) -> Task<Message> {
         let lang = self.lang();
         match message {
-            Message::Worker(sig) => {
-                self.apply_signal(sig);
+            Message::WorkerBatch(signals) => {
+                for sig in signals {
+                    self.apply_signal(sig);
+                }
             }
-            Message::CompactorSignal(sig) => {
-                let should_autoclose = matches!(
-                    &sig,
-                    compactor_tab::CompactorSignal::BatchDone(s)
-                        if self.mode == AppMode::PopupCompact
-                            && self.config.auto_close_on_success
-                            && !self.keep_open
-                            && s.failed == 0
-                            && s.cancelled == 0
-                );
-                if let Some(msg) = self.compactor.apply_signal(sig, lang) {
-                    self.banner = Some(msg);
+            Message::CompactorBatch(signals) => {
+                let mut should_autoclose = false;
+                for sig in signals {
+                    if matches!(
+                        &sig,
+                        compactor_tab::CompactorSignal::BatchDone(s)
+                            if self.mode == AppMode::PopupCompact
+                                && self.config.auto_close_on_success
+                                && !self.keep_open
+                                && s.failed == 0
+                                && s.cancelled == 0
+                    ) {
+                        should_autoclose = true;
+                    }
+                    if let Some(msg) = self.compactor.apply_signal(sig, lang) {
+                        self.banner = Some(msg);
+                    }
                 }
                 if should_autoclose {
                     let ticks = (self.config.auto_close_delay_ms / 200).max(5) as u32;
@@ -1464,6 +1476,7 @@ impl XConversionApp {
                         preset_name,
                         backend: None,
                         phase: JobPhase::Queued,
+                        rev: 0,
                     });
                 }
                 ConversionEvent::Started {
@@ -1472,11 +1485,13 @@ impl XConversionApp {
                     if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.backend = Some(backend);
                         j.phase = JobPhase::Running(ProgressMetrics::default());
+                        j.rev = j.rev.wrapping_add(1);
                     }
                 }
                 ConversionEvent::Progress { job_id, metrics } => {
                     if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.phase = JobPhase::Running(metrics);
+                        j.rev = j.rev.wrapping_add(1);
                     }
                 }
                 ConversionEvent::FallbackToCpu { job_id, reason } => {
@@ -1495,16 +1510,19 @@ impl XConversionApp {
                             output_size: result.output_size_bytes,
                             output_count,
                         };
+                        j.rev = j.rev.wrapping_add(1);
                     }
                 }
                 ConversionEvent::Failed { job_id, error } => {
                     if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.phase = JobPhase::Failed(error);
+                        j.rev = j.rev.wrapping_add(1);
                     }
                 }
                 ConversionEvent::Cancelled { job_id } => {
                     if let Some(j) = find_job_mut(&mut self.jobs, job_id) {
                         j.phase = JobPhase::Cancelled;
+                        j.rev = j.rev.wrapping_add(1);
                     }
                 }
             },
@@ -2598,39 +2616,43 @@ impl XConversionApp {
 
         let list_area: Element<'_, Message> = if self.jobs.is_empty() {
             let mut files_col = column![].spacing(6);
+            let is_busy = self.is_busy;
             for (idx, f) in self.pending_files.iter().enumerate() {
-                let mut item_row = row![
-                    container(text(&f.ext_badge).size(10).color(theme::TEXT_MUTED))
-                        .padding([2, 6])
-                        .style(theme::pill_style(theme::BORDER_SUBTLE, theme::TEXT_MUTED)),
-                    text(&f.name).size(13).color(theme::TEXT_PRIMARY),
-                    Space::with_width(Length::Fill),
-                    text(&f.size_label).size(11).color(theme::TEXT_MUTED),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
+                let key = (idx, f.path.clone(), is_busy);
+                files_col = files_col.push(lazy(key, move |_| {
+                    let mut item_row = row![
+                        container(text(f.ext_badge.clone()).size(10).color(theme::TEXT_MUTED))
+                            .padding([2, 6])
+                            .style(theme::pill_style(theme::BORDER_SUBTLE, theme::TEXT_MUTED)),
+                        text(f.name.clone()).size(13).color(theme::TEXT_PRIMARY),
+                        Space::with_width(Length::Fill),
+                        text(f.size_label.clone()).size(11).color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
 
-                if !self.is_busy {
-                    item_row = item_row.push(
-                        button(text("×").size(12))
-                            .padding([1, 6])
-                            .style(theme::ghost_button)
-                            .on_press(Message::RemovePendingFile(idx)),
-                    );
-                }
+                    if !is_busy {
+                        item_row = item_row.push(
+                            button(text("×").size(12))
+                                .padding([1, 6])
+                                .style(theme::ghost_button)
+                                .on_press(Message::RemovePendingFile(idx)),
+                        );
+                    }
 
-                files_col = files_col.push(
                     container(item_row)
                         .padding([8, 12])
                         .width(Length::Fill)
-                        .style(theme::card_style),
-                );
+                        .style(theme::card_style)
+                }));
             }
             theme::vscroll(files_col).into()
         } else {
             let mut list = column![].spacing(8);
+            let show_send = self.mode == AppMode::Dashboard;
             for job in &self.jobs {
-                list = list.push(self.view_job_card(job));
+                let key = (job.id, job.rev, lang, show_send);
+                list = list.push(lazy(key, move |_| view_job_card_owned(job, lang, show_send)));
             }
             theme::vscroll(list).into()
         };
@@ -3346,175 +3368,182 @@ impl XConversionApp {
     }
 
     fn view_job_card<'a>(&self, job: &'a JobCard) -> Element<'a, Message> {
-        let lang = self.lang();
-        let in_name = job
-            .input
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("arquivo");
-        let out_name = job
-            .output
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("saida");
+        view_job_card_owned(job, self.lang(), self.mode == AppMode::Dashboard)
+    }
+}
 
-        let badge_text = job
-            .backend
-            .as_ref()
-            .map(|b| b.badge())
-            .unwrap_or_else(|| lang.pick("FILA", "QUEUE").into());
+fn view_job_card_owned(
+    job: &JobCard,
+    lang: ResolvedLanguage,
+    show_send: bool,
+) -> Element<'static, Message> {
+    let in_name = job
+        .input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("arquivo")
+        .to_string();
+    let out_name = job
+        .output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("saida")
+        .to_string();
 
-        let (pct, meta, status_color, is_done, extra_pages_label) = match &job.phase {
-            JobPhase::Queued => (
-                0.0,
-                lang.pick("Aguardando na fila...", "Waiting in queue...")
-                    .into(),
-                theme::TEXT_MUTED,
-                false,
-                None,
-            ),
-            JobPhase::Running(m) => {
-                let eta = m
-                    .eta_secs
-                    .map(format_duration)
-                    .unwrap_or_else(|| "--:--".into());
-                let info = if m.fps > 0.1 {
-                    format!(
-                        "{:.1}% • {:.0} fps • {:.1}x • ETA {}",
-                        m.percent, m.fps, m.speed_x, eta
-                    )
-                } else {
-                    format!("{:.1}% • {:.1}x • ETA {}", m.percent, m.speed_x, eta)
-                };
-                (m.percent, info, theme::TEXT_PRIMARY, false, None)
-            }
-            JobPhase::Completed {
-                elapsed_secs,
-                input_size,
-                output_size,
-                output_count,
-            } => {
-                let meta_str = if *output_count > 1 {
-                    match lang {
-                        ResolvedLanguage::PtBr => format!(
-                            "Concluído em {:.2}s • {} páginas • {} → {}",
-                            elapsed_secs,
-                            output_count,
-                            format_bytes(*input_size),
-                            format_bytes(*output_size)
-                        ),
-                        ResolvedLanguage::En => format!(
-                            "Done in {:.2}s • {} pages • {} → {}",
-                            elapsed_secs,
-                            output_count,
-                            format_bytes(*input_size),
-                            format_bytes(*output_size)
-                        ),
-                    }
-                } else {
-                    match lang {
-                        ResolvedLanguage::PtBr => format!(
-                            "Concluído em {:.2}s • {} → {}",
-                            elapsed_secs,
-                            format_bytes(*input_size),
-                            format_bytes(*output_size)
-                        ),
-                        ResolvedLanguage::En => format!(
-                            "Done in {:.2}s • {} → {}",
-                            elapsed_secs,
-                            format_bytes(*input_size),
-                            format_bytes(*output_size)
-                        ),
-                    }
-                };
-                let extra = (*output_count > 1).then_some(*output_count - 1);
-                (100.0, meta_str, theme::ACCENT_OK, true, extra)
-            }
-            JobPhase::Failed(err) => {
-                let msg = match lang {
-                    ResolvedLanguage::PtBr => format!("Erro: {err}"),
-                    ResolvedLanguage::En => format!("Error: {err}"),
-                };
-                (0.0, msg, theme::ACCENT_ERR, false, None)
-            }
-            JobPhase::Cancelled => (
-                0.0,
-                lang.pick("Cancelado", "Canceled").into(),
-                theme::ACCENT_WARN,
-                false,
-                None,
-            ),
-        };
+    let badge_text = job
+        .backend
+        .as_ref()
+        .map(|b| b.badge())
+        .unwrap_or_else(|| lang.pick("FILA", "QUEUE").into());
 
-        let out_subtitle = match extra_pages_label {
-            Some(extra) => match lang {
-                ResolvedLanguage::PtBr => {
-                    format!("→ {out_name} (+{extra} páginas) ({})", job.preset_name)
+    let (pct, meta, status_color, is_done, extra_pages_label) = match &job.phase {
+        JobPhase::Queued => (
+            0.0,
+            lang.pick("Aguardando na fila...", "Waiting in queue...")
+                .into(),
+            theme::TEXT_MUTED,
+            false,
+            None,
+        ),
+        JobPhase::Running(m) => {
+            let eta = m
+                .eta_secs
+                .map(format_duration)
+                .unwrap_or_else(|| "--:--".into());
+            let info = if m.fps > 0.1 {
+                format!(
+                    "{:.1}% • {:.0} fps • {:.1}x • ETA {}",
+                    m.percent, m.fps, m.speed_x, eta
+                )
+            } else {
+                format!("{:.1}% • {:.1}x • ETA {}", m.percent, m.speed_x, eta)
+            };
+            (m.percent, info, theme::TEXT_PRIMARY, false, None)
+        }
+        JobPhase::Completed {
+            elapsed_secs,
+            input_size,
+            output_size,
+            output_count,
+        } => {
+            let meta_str = if *output_count > 1 {
+                match lang {
+                    ResolvedLanguage::PtBr => format!(
+                        "Concluído em {:.2}s • {} páginas • {} → {}",
+                        elapsed_secs,
+                        output_count,
+                        format_bytes(*input_size),
+                        format_bytes(*output_size)
+                    ),
+                    ResolvedLanguage::En => format!(
+                        "Done in {:.2}s • {} pages • {} → {}",
+                        elapsed_secs,
+                        output_count,
+                        format_bytes(*input_size),
+                        format_bytes(*output_size)
+                    ),
                 }
-                ResolvedLanguage::En => {
-                    format!("→ {out_name} (+{extra} pages) ({})", job.preset_name)
+            } else {
+                match lang {
+                    ResolvedLanguage::PtBr => format!(
+                        "Concluído em {:.2}s • {} → {}",
+                        elapsed_secs,
+                        format_bytes(*input_size),
+                        format_bytes(*output_size)
+                    ),
+                    ResolvedLanguage::En => format!(
+                        "Done in {:.2}s • {} → {}",
+                        elapsed_secs,
+                        format_bytes(*input_size),
+                        format_bytes(*output_size)
+                    ),
                 }
-            },
-            None => format!("→ {out_name} ({})", job.preset_name),
-        };
+            };
+            let extra = (*output_count > 1).then_some(*output_count - 1);
+            (100.0, meta_str, theme::ACCENT_OK, true, extra)
+        }
+        JobPhase::Failed(err) => {
+            let msg = match lang {
+                ResolvedLanguage::PtBr => format!("Erro: {err}"),
+                ResolvedLanguage::En => format!("Error: {err}"),
+            };
+            (0.0, msg, theme::ACCENT_ERR, false, None)
+        }
+        JobPhase::Cancelled => (
+            0.0,
+            lang.pick("Cancelado", "Canceled").into(),
+            theme::ACCENT_WARN,
+            false,
+            None,
+        ),
+    };
 
-        let bar_style = if is_done {
-            theme::ok_progress
-        } else {
-            theme::white_progress
-        };
+    let out_subtitle = match extra_pages_label {
+        Some(extra) => match lang {
+            ResolvedLanguage::PtBr => {
+                format!("→ {out_name} (+{extra} páginas) ({})", job.preset_name)
+            }
+            ResolvedLanguage::En => {
+                format!("→ {out_name} (+{extra} pages) ({})", job.preset_name)
+            }
+        },
+        None => format!("→ {out_name} ({})", job.preset_name),
+    };
 
-        let mut card_col = column![
-            row![
-                column![
-                    text(in_name).size(13).color(theme::TEXT_PRIMARY),
-                    text(out_subtitle).size(11).color(theme::TEXT_MUTED),
-                ]
-                .spacing(2),
-                Space::with_width(Length::Fill),
-                container(text(badge_text).size(10).color(status_color))
-                    .padding([3, 9])
-                    .style(theme::pill_style(status_color, status_color)),
+    let bar_style = if is_done {
+        theme::ok_progress
+    } else {
+        theme::white_progress
+    };
+
+    let mut card_col = column![
+        row![
+            column![
+                text(in_name).size(13).color(theme::TEXT_PRIMARY),
+                text(out_subtitle).size(11).color(theme::TEXT_MUTED),
             ]
-            .align_y(Alignment::Center),
-            progress_bar(0.0..=100.0, pct).height(4).style(bar_style),
-            text(meta).size(11).color(status_color),
+            .spacing(2),
+            Space::with_width(Length::Fill),
+            container(text(badge_text).size(10).color(status_color))
+                .padding([3, 9])
+                .style(theme::pill_style(status_color, status_color)),
         ]
-        .spacing(7);
+        .align_y(Alignment::Center),
+        progress_bar(0.0..=100.0, pct).height(4).style(bar_style),
+        text(meta).size(11).color(status_color),
+    ]
+    .spacing(7);
 
-        if is_done {
-            let mut actions = row![button(
-                text(lang.pick("Abrir pasta", "Open folder")).size(11)
-            )
-            .padding([3, 9])
-            .style(theme::ghost_button)
-            .on_press(Message::OpenOutputFolder(job.output.clone()))]
-            .spacing(6);
-            if self.mode == AppMode::Dashboard {
-                actions = actions.push(
-                    button(
-                        text(lang.pick("Enviar p/ Compactor", "Send to Compactor")).size(11),
-                    )
+    if is_done {
+        let mut actions = row![button(
+            text(lang.pick("Abrir pasta", "Open folder")).size(11)
+        )
+        .padding([3, 9])
+        .style(theme::ghost_button)
+        .on_press(Message::OpenOutputFolder(job.output.clone()))]
+        .spacing(6);
+        if show_send {
+            actions = actions.push(
+                button(text(lang.pick("Enviar p/ Compactor", "Send to Compactor")).size(11))
                     .padding([3, 9])
                     .style(theme::ghost_button)
                     .on_press(Message::SendToCompactor(job.output.clone())),
-                );
-            }
-            card_col = card_col.push(actions);
+            );
         }
-
-        container(card_col)
-            .padding(12)
-            .width(Length::Fill)
-            .style(theme::card_style)
-            .into()
+        card_col = card_col.push(actions);
     }
+
+    container(card_col)
+        .padding(12)
+        .width(Length::Fill)
+        .style(theme::card_style)
+        .into()
 }
 
 fn receiver_subscription<T, M>(
     id: &'static str,
     rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<T>>>,
-    map: fn(T) -> M,
+    map: fn(Vec<T>) -> M,
 ) -> Subscription<M>
 where
     T: Send + 'static,
@@ -3523,11 +3552,20 @@ where
     Subscription::run_with_id(
         id,
         iced::futures::stream::unfold(rx, move |rx| async move {
-            let item = {
+            let batch = {
                 let mut guard = rx.lock().await;
-                guard.recv().await
+                let first = guard.recv().await?;
+                let mut items = Vec::with_capacity(8);
+                items.push(first);
+                while items.len() < 64 {
+                    match guard.try_recv() {
+                        Ok(v) => items.push(v),
+                        Err(_) => break,
+                    }
+                }
+                items
             };
-            item.map(|val| (map(val), rx))
+            Some((map(batch), rx))
         }),
     )
 }

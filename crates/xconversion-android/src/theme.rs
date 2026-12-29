@@ -16,8 +16,9 @@ pub fn apply_amoled_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_PURE_BLACK;
     visuals.window_fill = BG_SURFACE;
-    visuals.extreme_bg_color = BG_SURFACE;
+    visuals.extreme_bg_color = BG_ELEVATED;
     visuals.faint_bg_color = BG_ELEVATED;
+    visuals.slider_trailing_fill = true;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.selection.bg_fill = Color32::from_rgb(60, 60, 60);
     visuals.selection.stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
@@ -104,12 +105,13 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Re
         Color32::from_rgb(38, 38, 38)
     };
     let txt = if enabled { BG_PURE_BLACK } else { TEXT_MUTED };
+    let w = ui.available_width();
     let btn = egui::Button::new(RichText::new(label).size(14.5).strong().color(txt))
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, fill))
-        .corner_radius(CornerRadius::same(10))
-        .min_size(Vec2::new(ui.available_width(), 48.0));
-    ui.add_enabled(enabled, btn)
+        .corner_radius(CornerRadius::same(10));
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized(Vec2::new(w, 48.0), btn))
+        .inner
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -122,12 +124,97 @@ pub fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 pub fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let w = ui.available_width();
     let btn = egui::Button::new(RichText::new(label).size(14.5).strong().color(ACCENT_ERR))
         .fill(Color32::from_rgb(31, 8, 8))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(115, 31, 31)))
-        .corner_radius(CornerRadius::same(10))
-        .min_size(Vec2::new(ui.available_width(), 48.0));
-    ui.add(btn)
+        .corner_radius(CornerRadius::same(10));
+    ui.add_sized(Vec2::new(w, 48.0), btn)
+}
+
+pub fn slider_u8(
+    ui: &mut egui::Ui,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+) -> egui::Response {
+    let mut v = *value as u32;
+    let resp = slider_u32(ui, &mut v, *range.start() as u32, *range.end() as u32);
+    *value = v.clamp(*range.start() as u32, *range.end() as u32) as u8;
+    resp
+}
+
+pub fn slider_u16(
+    ui: &mut egui::Ui,
+    value: &mut u16,
+    range: std::ops::RangeInclusive<u16>,
+) -> egui::Response {
+    let mut v = *value as u32;
+    let resp = slider_u32(ui, &mut v, *range.start() as u32, *range.end() as u32);
+    *value = v.clamp(*range.start() as u32, *range.end() as u32) as u16;
+    resp
+}
+
+fn slider_u32(ui: &mut egui::Ui, value: &mut u32, min: u32, max: u32) -> egui::Response {
+    let w = ui.available_width().max(120.0);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), egui::Sense::click_and_drag());
+
+    let pad = 12.0;
+    let track_left = rect.left() + pad;
+    let track_right = (rect.right() - pad).max(track_left + 1.0);
+    let track_w = track_right - track_left;
+
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+            let next = (min as f32 + t * (max - min) as f32).round() as u32;
+            let next = next.clamp(min, max);
+            if next != *value {
+                *value = next;
+                resp.mark_changed();
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let frac = if max > min {
+            ((*value).clamp(min, max) - min) as f32 / (max - min) as f32
+        } else {
+            0.0
+        };
+        let thumb_x = track_left + frac * track_w;
+        let cy = rect.center().y;
+        let painter = ui.painter();
+
+        // Unfilled track
+        let rail_bg = egui::Rect::from_min_max(
+            egui::pos2(track_left, cy - 3.0),
+            egui::pos2(track_right, cy + 3.0),
+        );
+        painter.rect_filled(rail_bg, CornerRadius::same(3), Color32::from_rgb(56, 56, 56));
+
+        // Active filled track
+        let fill_right = thumb_x.max(track_left + 3.0).min(track_right);
+        let rail_fg = egui::Rect::from_min_max(
+            egui::pos2(track_left, cy - 3.0),
+            egui::pos2(fill_right, cy + 3.0),
+        );
+        painter.rect_filled(rail_fg, CornerRadius::same(3), TEXT_PRIMARY);
+
+        // Solid thumb handle
+        let radius = if resp.dragged() || resp.hovered() {
+            12.0
+        } else {
+            10.5
+        };
+        painter.circle(
+            egui::pos2(thumb_x, cy),
+            radius,
+            TEXT_PRIMARY,
+            Stroke::new(2.0_f32, BG_PURE_BLACK),
+        );
+    }
+
+    resp
 }
 
 pub fn segment_button(

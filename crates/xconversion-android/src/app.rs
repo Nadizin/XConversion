@@ -850,7 +850,6 @@ impl XConversionMobileApp {
             {
                 if p.category == "Image" || p.category == "Video" {
                     ui.add_space(4.0);
-                    ui.spacing_mut().slider_width = (inner_w - 8.0).max(140.0);
                     if p.output_format.supports_quality_slider() {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Qualidade").size(12.0).color(theme::TEXT_MUTED));
@@ -862,9 +861,7 @@ impl XConversionMobileApp {
                                 );
                             });
                         });
-                        ui.add(
-                            egui::Slider::new(&mut p.quality_percent, 10..=100).show_value(false),
-                        );
+                        theme::slider_u8(ui, &mut p.quality_percent, 10..=100);
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Escala").size(12.0).color(theme::TEXT_MUTED));
@@ -876,7 +873,7 @@ impl XConversionMobileApp {
                             );
                         });
                     });
-                    ui.add(egui::Slider::new(&mut p.scale_percent, 10..=100).show_value(false));
+                    theme::slider_u16(ui, &mut p.scale_percent, 10..=100);
                 }
             }
         });
@@ -1200,7 +1197,6 @@ impl XConversionMobileApp {
         theme::surface_frame().show(ui, |ui| {
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.spacing_mut().slider_width = (inner_w - 8.0).max(140.0);
 
             ui.label(RichText::new("Modo").size(12.0).color(theme::TEXT_MUTED));
             let mode_cols: usize = if inner_w < 380.0 { 2 } else { 3 };
@@ -1445,12 +1441,7 @@ impl XConversionMobileApp {
                             );
                         });
                     });
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cmp_cfg.video.crf, 0..=51)
-                                .show_value(false),
-                        )
-                        .changed();
+                    changed |= theme::slider_u8(ui, &mut self.cmp_cfg.video.crf, 0..=51).changed();
                 }
 
                 let adv_label = if self.cmp_video_adv_open {
@@ -1636,12 +1627,8 @@ impl XConversionMobileApp {
                             );
                         });
                     });
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cmp_cfg.image.quality, 5..=100)
-                                .show_value(false),
-                        )
-                        .changed();
+                    changed |=
+                        theme::slider_u8(ui, &mut self.cmp_cfg.image.quality, 5..=100).changed();
                 }
                 let adv_label = if self.cmp_image_adv_open {
                     "Controles avancados ▴"
@@ -1699,12 +1686,9 @@ impl XConversionMobileApp {
                             );
                         });
                     });
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cmp_cfg.pdf.image_quality, 15..=95)
-                                .show_value(false),
-                        )
-                        .changed();
+                    changed |=
+                        theme::slider_u8(ui, &mut self.cmp_cfg.pdf.image_quality, 15..=95)
+                            .changed();
                 }
                 changed |= ui
                     .checkbox(&mut self.cmp_cfg.pdf.grayscale, "Imagens em P&B")
@@ -1740,12 +1724,9 @@ impl XConversionMobileApp {
                         );
                     });
                 });
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.cmp_cfg.document.image_quality, 20..=95)
-                            .show_value(false),
-                    )
-                    .changed();
+                changed |=
+                    theme::slider_u8(ui, &mut self.cmp_cfg.document.image_quality, 20..=95)
+                        .changed();
             }
             FileCategory::Archive | FileCategory::Other => {
                 ui.label(
@@ -1796,12 +1777,8 @@ impl XConversionMobileApp {
                         );
                     });
                 });
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.cmp_cfg.archive.level, 1..=max_l)
-                            .show_value(false),
-                    )
-                    .changed();
+                changed |=
+                    theme::slider_u8(ui, &mut self.cmp_cfg.archive.level, 1..=max_l).changed();
                 changed |= ui
                     .checkbox(&mut self.cmp_cfg.force_archive_all, "Empacotar tudo")
                     .changed();

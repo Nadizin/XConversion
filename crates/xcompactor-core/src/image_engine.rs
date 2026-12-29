@@ -124,7 +124,7 @@ fn encode_png8_quantized(img: &DynamicImage, settings: &ImageSettings) -> Result
         10
     };
     let nq = NeuQuant::new(sample_fac, 256, &pixels);
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let idx = nq.index_of(px);
         let mapped = nq.lookup(idx).unwrap_or([px[0], px[1], px[2], px[3]]);
         px[0] = mapped[0];

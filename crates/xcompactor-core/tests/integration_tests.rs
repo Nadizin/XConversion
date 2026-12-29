@@ -274,7 +274,7 @@ fn test_archive_formats_roundtrip() {
             zip_method: ZipMethod::Zstd,
             ..ArchiveSettings::default()
         };
-        compress_to_archive(&[src.clone()], &out, &settings).unwrap();
+        compress_to_archive(std::slice::from_ref(&src), &out, &settings).unwrap();
         let comp_len = std::fs::metadata(&out).unwrap().len();
         assert!(
             comp_len > 0 && comp_len < content.len() as u64,
@@ -455,12 +455,14 @@ async fn test_size_limit_image_pdf_and_audio() {
     let pdf = dir.path().join("doc.pdf");
     make_sample_pdf_with_image(&pdf);
 
-    let mut cfg = CompressionConfig::default();
-    cfg.preset = CompressionPreset::Custom;
-    cfg.keep_smaller_only = false;
-    cfg.size_limit_enabled = true;
-    cfg.max_size_mb = limit_mb;
-    cfg.output_dir = Some(out_dir.to_string_lossy().to_string());
+    let mut cfg = CompressionConfig {
+        preset: CompressionPreset::Custom,
+        keep_smaller_only: false,
+        size_limit_enabled: true,
+        max_size_mb: limit_mb,
+        output_dir: Some(out_dir.to_string_lossy().to_string()),
+        ..Default::default()
+    };
     cfg.image.format = ImageOutputFormat::Jpeg;
     cfg.image.quality = 95;
     cfg.image.resize_mode = ImageResizeMode::None;
@@ -517,14 +519,16 @@ async fn test_size_limit_image_pdf_and_audio() {
             .unwrap();
         assert!(status.success());
 
-        let mut audio_cfg = CompressionConfig::default();
-        audio_cfg.preset = CompressionPreset::Custom;
-        audio_cfg.keep_smaller_only = false;
-        audio_cfg.size_limit_enabled = true;
-        audio_cfg.max_size_mb = 0.08;
-        audio_cfg.audio.format = AudioOutputFormat::Wav;
         let audio_out = dir.path().join("audio_out");
-        audio_cfg.output_dir = Some(audio_out.to_string_lossy().to_string());
+        let mut audio_cfg = CompressionConfig {
+            preset: CompressionPreset::Custom,
+            keep_smaller_only: false,
+            size_limit_enabled: true,
+            max_size_mb: 0.08,
+            output_dir: Some(audio_out.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        audio_cfg.audio.format = AudioOutputFormat::Wav;
 
         let summary = run_batch(
             vec![BatchItemInput {
@@ -588,17 +592,19 @@ async fn test_size_limit_video_if_ffmpeg_present() {
 
     let limit_mb = 0.5;
     let limit_bytes = (limit_mb * 1024.0 * 1024.0) as u64;
-    let mut cfg = CompressionConfig::default();
-    cfg.preset = CompressionPreset::Custom;
-    cfg.keep_smaller_only = false;
-    cfg.size_limit_enabled = true;
-    cfg.max_size_mb = limit_mb;
+    let out_dir = dir.path().join("video_out");
+    let mut cfg = CompressionConfig {
+        preset: CompressionPreset::Custom,
+        keep_smaller_only: false,
+        size_limit_enabled: true,
+        max_size_mb: limit_mb,
+        output_dir: Some(out_dir.to_string_lossy().to_string()),
+        ..Default::default()
+    };
     cfg.video.codec = VideoCodec::H264;
     cfg.video.rate_mode = VideoRateMode::Crf;
     cfg.video.crf = 18;
     cfg.video.speed_preset = VideoSpeedPreset::Ultrafast;
-    let out_dir = dir.path().join("video_out");
-    cfg.output_dir = Some(out_dir.to_string_lossy().to_string());
 
     let summary = run_batch(
         vec![BatchItemInput {

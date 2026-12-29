@@ -2,9 +2,12 @@ name: Build & Release (Windows + Linux + Android)
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -15,8 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
       - name: Run Windows tests
-        run: cargo test -p xconversion-core -p xcompactor-core
+        run: cargo test --release -p xconversion-core -p xcompactor-core
       - name: Build Windows release binaries + COM Shell DLL
         run: cargo build --release -p xconversion-ui -p xconversion-cli -p xconversion-shell
       - name: Build native Windows Setup.exe (Inno Setup 6)
@@ -56,8 +62,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config liblzma-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev libgtk-3-dev
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
       - name: Run tests
-        run: cargo test -p xconversion-core -p xcompactor-core
+        run: cargo test --release -p xconversion-core -p xcompactor-core
       - name: Build Linux release binaries
         run: cargo build --release -p xconversion-ui -p xconversion-cli
       - name: Package Linux bundle
@@ -117,7 +126,19 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release
+
+      - name: Cache patched cargo-apk
+        id: cache-cargo-apk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-apk
+          key: cargo-apk-282639508eeed7d73f2e1eaeea042da2716436d5-${{ runner.os }}
+
       - name: Install patched cargo-apk
+        if: steps.cache-cargo-apk.outputs.cache-hit != 'true'
         run: cargo install --git https://github.com/parasyte/cargo-apk.git --rev 282639508eeed7d73f2e1eaeea042da2716436d5 cargo-apk
 
       - name: Prepare Android release keystore
@@ -145,7 +166,15 @@ jobs:
       - name: Build pure Rust Android APK
         run: cargo apk build --release -p xconversion-android --lib
 
+      - name: Cache bundled Android FFmpeg
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: build/ffmpeg
+          key: android-ffmpeg-d725d5c9a18c3a99a13ee0308bf78275dc310760
+
       - name: Download bundled Android FFmpeg (arm64-v8a + armeabi-v7a)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         run: |
           FFMPEG_REF="d725d5c9a18c3a99a13ee0308bf78275dc310760"
           for ABI in arm64-v8a armeabi-v7a; do

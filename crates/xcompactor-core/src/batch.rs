@@ -893,7 +893,7 @@ pub async fn run_batch(
         auto_workers
     };
     let sem = Arc::new(Semaphore::new(max_workers));
-    let ffmpeg_sem = Arc::new(Semaphore::new((max_workers / 2).max(1).min(2)));
+    let ffmpeg_sem = Arc::new(Semaphore::new((max_workers / 2).clamp(1, 2)));
 
     let mut handles = Vec::with_capacity(items.len());
     for item in items {

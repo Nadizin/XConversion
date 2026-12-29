@@ -9,15 +9,16 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
+type CachedFfmpegPair = Option<(Option<PathBuf>, Option<PathBuf>)>;
+
 static CUSTOM_FFMPEG_PATH: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
-static CACHED_BINARIES: OnceLock<RwLock<Option<(Option<PathBuf>, Option<PathBuf>)>>> =
-    OnceLock::new();
+static CACHED_BINARIES: OnceLock<RwLock<CachedFfmpegPair>> = OnceLock::new();
 
 fn custom_path_store() -> &'static RwLock<Option<PathBuf>> {
     CUSTOM_FFMPEG_PATH.get_or_init(|| RwLock::new(None))
 }
 
-fn cache_store() -> &'static RwLock<Option<(Option<PathBuf>, Option<PathBuf>)>> {
+fn cache_store() -> &'static RwLock<CachedFfmpegPair> {
     CACHED_BINARIES.get_or_init(|| RwLock::new(None))
 }
 
@@ -441,13 +442,8 @@ fn pick_video_encoder(
         VideoCodec::Copy => ("copy", HwAccel::Cpu),
         VideoCodec::Gif => ("gif", HwAccel::Cpu),
         VideoCodec::H264 | VideoCodec::Auto => {
-            if matches!(hw, HwAccel::Nvenc | HwAccel::Auto)
-                && has("h264_nvenc")
-                && hw != HwAccel::Cpu
-            {
-                if hw == HwAccel::Nvenc {
-                    return ("h264_nvenc", HwAccel::Nvenc);
-                }
+            if hw == HwAccel::Nvenc && has("h264_nvenc") {
+                return ("h264_nvenc", HwAccel::Nvenc);
             }
             if hw == HwAccel::Amf && has("h264_amf") {
                 return ("h264_amf", HwAccel::Amf);
@@ -542,6 +538,7 @@ pub fn audio_output_extension(input_path: &Path, settings: &AudioSettings) -> St
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_with_progress<F>(
     ffmpeg_path: &Path,
     args: &[String],
@@ -604,7 +601,7 @@ where
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
                         let _ = child.kill().await;
-                        let _ = stderr_handle.abort();
+                        stderr_handle.abort();
                         return Err(CompactorError::Cancelled);
                     }
                 }

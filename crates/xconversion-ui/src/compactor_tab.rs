@@ -1114,6 +1114,7 @@ impl CompactorState {
             .or_else(|| self.queue.first().map(|i| i.path.clone()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_popup_compact(
         &mut self,
         preset_slug: &str,
@@ -2688,14 +2689,13 @@ pub fn open_in_file_manager(path: &std::path::Path) {
             .unwrap_or(normalized)
             .replace('/', "\\");
 
-        if std::path::Path::new(&clean).exists() {
-            if std::process::Command::new("explorer.exe")
+        if std::path::Path::new(&clean).exists()
+            && std::process::Command::new("explorer.exe")
                 .raw_arg(format!("/select,\"{clean}\""))
                 .spawn()
                 .is_ok()
-            {
-                return;
-            }
+        {
+            return;
         }
         let folder = std::path::Path::new(&clean)
             .parent()

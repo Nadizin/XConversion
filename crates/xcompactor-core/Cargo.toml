@@ -19,15 +19,14 @@ lopdf = "0.34"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 brotli = "7"
 lzma-rust2 = "0.10"
-sevenz-rust2 = "0.18"
+sevenz-rust2.workspace = true
 bzip2 = "0.5"
 zstd = "0.13"
 zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd", "time"] }
-tar = "0.4"
-tokio = { version = "1", features = ["full"] }
-rayon = "1.10"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+tar.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"

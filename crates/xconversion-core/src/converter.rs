@@ -1402,6 +1402,7 @@ async fn run_gif_two_pass(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_with_progress(
     job_id: usize,
     ffmpeg_path: &Path,
@@ -1620,11 +1621,7 @@ pub fn can_smart_remux(input: &Path, preset: &Preset, media: &MediaInfo) -> bool
     }
 
     match out_ext.as_str() {
-        "mp4" | "mov" => match acodec.as_deref() {
-            None => true,
-            Some("aac" | "mp3") => true,
-            _ => false,
-        },
+        "mp4" | "mov" => matches!(acodec.as_deref(), None | Some("aac" | "mp3")),
         "mkv" => true,
         _ => false,
     }
@@ -1718,7 +1715,7 @@ pub fn build_gif_two_pass_args(
     }
 
     let palette_fps = if media.duration_secs > 10.0 {
-        fps.min(5).max(2)
+        fps.clamp(2, 5)
     } else {
         fps
     };
@@ -1869,6 +1866,7 @@ fn build_video_filters(
     vf_parts
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_ffmpeg_args(
     input: &Path,
     output: &Path,
@@ -2899,7 +2897,10 @@ mod tests {
             compute_target_bitrates_kbps(Some(2.0), 60.0, true, AudioCodec::Aac, Some(128))
                 .expect("budget should be computed");
         assert!(ak_long.unwrap() < 96, "audio should clamp for tight budget: {ak_long:?}");
-        assert!(vk_long >= 150 && vk_long <= 220, "unexpected long video kbps: {vk_long}");
+        assert!(
+            (150..=220).contains(&vk_long),
+            "unexpected long video kbps: {vk_long}"
+        );
 
         let mut preset = default_presets()
             .into_iter()

@@ -15,16 +15,17 @@ xcompactor-core = { path = "../xcompactor-core" }
 eframe = { version = "0.31.1", default-features = false, features = [
     "glow",
     "default_fonts",
-    "wayland",
-    "x11",
     "android-native-activity",
 ] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio.workspace = true
 uuid = { version = "1", features = ["v4"] }
-log = "0.4"
+
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["wayland", "x11"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = "0.30"
+log = "0.4"
 android_logger = "0.14"
 jni = "0.21"
 zip = { version = "2", default-features = false, features = ["deflate"] }

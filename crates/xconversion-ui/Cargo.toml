@@ -12,7 +12,6 @@ path = "src/main.rs"
 xconversion-core = { path = "../xconversion-core" }
 xcompactor-core = { path = "../xcompactor-core" }
 uuid = { version = "1", features = ["v4"] }
-anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tracing.workspace = true

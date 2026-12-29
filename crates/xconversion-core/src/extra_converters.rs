@@ -191,7 +191,7 @@ pub fn convert_archive_native(input: &Path, output: &Path, preset: &Preset) -> R
         match preset.output_format {
             OutputFormat::Zip => pack_zip(&staging, output)?,
             OutputFormat::TarGz => pack_targz(&staging, output)?,
-            OutputFormat::SevenZ => sevenz_rust::compress_to_path(&staging, output)
+            OutputFormat::SevenZ => sevenz_rust2::compress_to_path(&staging, output)
                 .map_err(|e| anyhow!("Falha ao compactar 7z: {e}"))?,
             other => {
                 return Err(anyhow!(
@@ -256,7 +256,7 @@ fn extract_archive(input: &Path, dest: &Path) -> Result<()> {
         std::io::copy(&mut dec, &mut out)?;
         Ok(())
     } else if name_lower.ends_with(".7z") {
-        sevenz_rust::decompress_file(input, dest)
+        sevenz_rust2::decompress_file(input, dest)
             .map_err(|e| anyhow!("Falha ao extrair 7z: {e}"))?;
         Ok(())
     } else {

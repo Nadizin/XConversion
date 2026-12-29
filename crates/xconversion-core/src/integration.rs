@@ -159,12 +159,15 @@ mod windows_impl {
                 }
             }
 
-            // Windows Explorer static cascade menus display at most 16 items per level.
-            // Keep top presets + folders + Configure presets... within 16 by placing overflow root presets into "More formats".
+            // Windows Explorer static cascade menus display at most 16 items per level
+            // (and some builds count the separator before "Configure presets...").
+            // Keep direct presets + Compactar + folders + Configure presets... within 15
+            // by placing overflow root presets into "More formats".
+            let max_items = 15usize;
             let total_entries = root_presets.len() + folders.len() + 2;
-            let (direct_roots, overflow_roots) = if total_entries > 16 {
+            let (direct_roots, overflow_roots) = if total_entries > max_items {
                 let reserve = folders.len() + 3; // folders + "More formats" + "Compactar" + "Configure presets..."
-                let keep = 16usize.saturating_sub(reserve);
+                let keep = max_items.saturating_sub(reserve);
                 let split_idx = keep.min(root_presets.len());
                 (&root_presets[..split_idx], &root_presets[split_idx..])
             } else {
@@ -179,6 +182,22 @@ mod windows_impl {
                 item_key.set_value("MUIVerb", &preset.name)?;
                 let (cmd_key, _) = item_key.create_subkey("command")?;
                 let cmdline = format!("\"{exe_str}\" convert --preset {} \"%1\"", preset.id);
+                cmd_key.set_value("", &cmdline)?;
+            }
+
+            // Place Compactar right after direct presets and before folders (zip icon)
+            let cmp_key_name = format!("{:02}_compact", order_idx);
+            order_idx += 1;
+            let (cmp_key, _) = shell_sub.create_subkey(&cmp_key_name)?;
+            cmp_key.set_value("MUIVerb", &"Compactar")?;
+            cmp_key.set_value("SubCommands", &"")?;
+            cmp_key.set_value("Icon", &"imageres.dll,-174")?;
+            let (cmp_sub, _) = cmp_key.create_subkey("shell")?;
+            for (idx, (slug, label, args)) in COMPACT_SHORTCUTS.iter().enumerate() {
+                let (item_key, _) = cmp_sub.create_subkey(format!("{idx:02}_{slug}"))?;
+                item_key.set_value("MUIVerb", label)?;
+                let (cmd_key, _) = item_key.create_subkey("command")?;
+                let cmdline = format!("\"{exe_str}\" {args} \"%1\"");
                 cmd_key.set_value("", &cmdline)?;
             }
 
@@ -207,20 +226,6 @@ mod windows_impl {
 
             for (folder_name, items) in &folders {
                 write_folder(folder_name, items)?;
-            }
-
-            // Add Compactar submenu with quick presets
-            let (cmp_key, _) = shell_sub.create_subkey("98_compact")?;
-            cmp_key.set_value("MUIVerb", &"Compactar")?;
-            cmp_key.set_value("SubCommands", &"")?;
-            cmp_key.set_value("Icon", &"imageres.dll,-174")?;
-            let (cmp_sub, _) = cmp_key.create_subkey("shell")?;
-            for (idx, (slug, label, args)) in COMPACT_SHORTCUTS.iter().enumerate() {
-                let (item_key, _) = cmp_sub.create_subkey(format!("{idx:02}_{slug}"))?;
-                item_key.set_value("MUIVerb", label)?;
-                let (cmd_key, _) = item_key.create_subkey("command")?;
-                let cmdline = format!("\"{exe_str}\" {args} \"%1\"");
-                cmd_key.set_value("", &cmdline)?;
             }
 
             // Add Settings entry at the bottom of the submenu with gear icon

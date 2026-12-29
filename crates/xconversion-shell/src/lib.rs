@@ -197,10 +197,6 @@ mod win_shell {
                 }
             }
 
-            for (folder_name, children) in folders {
-                items.push(FolderExplorerCommand::new(folder_name, children).into());
-            }
-
             let compact_children: Vec<IExplorerCommand> = vec![
                 CompactExplorerCommand::new("Equilibrado".into(), "balanced".into(), None).into(),
                 CompactExplorerCommand::new("8 MB (Discord)".into(), "balanced".into(), Some(8))
@@ -214,7 +210,20 @@ mod win_shell {
                 CompactExplorerCommand::new("25 MB (Email)".into(), "balanced".into(), Some(25))
                     .into(),
             ];
-            items.push(FolderExplorerCommand::new("Compactar".into(), compact_children).into());
+            items.push(
+                FolderExplorerCommand::new(
+                    "Compactar".into(),
+                    "imageres.dll,-174",
+                    compact_children,
+                )
+                .into(),
+            );
+
+            for (folder_name, children) in folders {
+                items.push(
+                    FolderExplorerCommand::new(folder_name, "imageres.dll,-3", children).into(),
+                );
+            }
 
             items.push(
                 PresetExplorerCommand::new(
@@ -236,13 +245,18 @@ mod win_shell {
     #[implement(IExplorerCommand)]
     struct FolderExplorerCommand {
         title: String,
+        icon: &'static str,
         children: Vec<IExplorerCommand>,
     }
 
     impl FolderExplorerCommand {
-        fn new(title: String, children: Vec<IExplorerCommand>) -> Self {
+        fn new(title: String, icon: &'static str, children: Vec<IExplorerCommand>) -> Self {
             OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
-            Self { title, children }
+            Self {
+                title,
+                icon,
+                children,
+            }
         }
     }
 
@@ -258,7 +272,7 @@ mod win_shell {
         }
 
         fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-            alloc_co_task_pwstr("imageres.dll,-3")
+            alloc_co_task_pwstr(self.icon)
         }
 
         fn GetToolTip(
